@@ -580,7 +580,7 @@ def test_numbers_and_units_are_not_taken_for_urls():
     ("raw", "expected"),
     [
         ("GPU 温度は **29.0 ℃** です", "GPU 温度は *29.0 ℃* です"),
-        ("**吸気** は 31.5、**排気** は 48.0", "*吸気* は 31.5、*排気* は 48.0"),
+        ("**吸気** は 31.5、**排気** は 48.0", "*吸気* は 31.5、 *排気* は 48.0"),  # #443
         ("**温度 < 50** & 安定", "*温度 &lt; 50* &amp; 安定"),  # エスケープと両立する
     ],
 )
@@ -608,6 +608,30 @@ def test_single_asterisks_and_underscores_are_left_alone():
     `__…__` は直さない（`gpu__core` のような名前を壊さない）。
     """
     assert sanitize("*注意* と _参考_ と __x__") == "*注意* と _参考_ と __x__"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("PWM 40.0 %、**724 rpm**", "PWM 40.0 %、 *724 rpm*"),  # 本番で見た形
+        ("PWM 40.0 %、*724 rpm*", "PWM 40.0 %、 *724 rpm*"),  # LLM が最初から mrkdwn で書いた
+        ("吸気は**31.5 ℃**です", "吸気は *31.5 ℃* です"),  # 両側に日本語
+        ("（**注意**）", "（ *注意* ）"),  # 全角の括弧
+        ("温度は **29.0 ℃** です", "温度は *29.0 ℃* です"),  # 既に空白があれば足さない
+        ("*注意*: 31.5", "*注意*: 31.5"),  # ASCII の記号は Slack が境界とみなす
+        ("合計は 2*3*4 です", "合計は 2*3*4 です"),  # ASCII の英数字に接するものは触らない
+        ("合計は 2**10 です", "合計は 2**10 です"),
+    ],
+)
+def test_bold_next_to_japanese_gets_a_space(raw, expected):
+    """`*` が日本語の文字に接すると Slack は太字にしないので空白を挟む（#443）。"""
+    assert sanitize(raw) == expected
+
+
+def test_padding_bold_does_not_change_the_number_check():
+    raw = "PWM 40.0 %、**724 rpm**"
+    assert invented_numbers(raw, frozenset({40.0, 724.0})) == []
+    assert number_values(sanitize(raw)) == number_values(raw)
 
 
 def test_bold_around_a_bare_url_leaves_no_stray_asterisk():
