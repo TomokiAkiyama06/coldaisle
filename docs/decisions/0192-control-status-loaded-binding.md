@@ -1,4 +1,4 @@
-# 決定記録 0191: `coldaisle-control status` に、fand が起動時に束縛した artifact と Control Config と照合の上限を出す
+# 決定記録 0192: `coldaisle-control status` に、fand が起動時に束縛した artifact と Control Config と照合の上限を出す
 
 - **種別**: Decision Record
 - **Status**: Proposed
