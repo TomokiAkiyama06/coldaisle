@@ -85,7 +85,22 @@ sudo ln -s /var/lib/coldaisle /opt/coldaisle/var
 # Python はシステムのもの（Ubuntu 24.04 の python3.12）を使う
 cd /opt/coldaisle
 sudo UV_PYTHON_DOWNLOADS=never "$(command -v uv)" sync --no-dev --python /usr/bin/python3.12
+
+# uv が作るロック用の空ファイルを、誰でも書ける 0666 から 0644 へ下げる（下の注記。#217）
+for f in /opt/coldaisle/.venv/.lock /opt/coldaisle-python/.lock; do
+  if sudo test -e "$f"; then sudo chmod 0644 "$f"; fi
+done
+# 何も出ないこと（/opt/coldaisle-python が無い導入先では、その行のエラーは無視してよい）
+sudo find /opt/coldaisle /opt/coldaisle-python -perm -o+w ! -type l
 ```
+
+**uv は、venv の直下（`/opt/coldaisle/.venv/.lock`）と uv の管理する Python の置き場所の直下
+（`/opt/coldaisle-python/.lock`）に、ロック用の空ファイルを `0666`（root の所有）で作ります。**
+import には使われませんが、誰でも書ける場所を `/opt` に残さないため、上の `chmod 0644` で下げます
+（残っていると 6.7 の手順 9 の 6 で「書ける」と出て C1 が不合格になります）。uv は venv を作り直したとき・
+Python を入れ直したときにまた `0666` で作るので、**`/opt` の venv の同期・Python の導入のたびに**
+（4 節の「コードを更新するとき」、6.9 の手順 1 を含む）上の `chmod` と `find` をやり直し、`find` が何も
+出さないことを見ます。
 
 **`/opt/coldaisle` を `coldaisle` の所有にしません。** 常駐する daemon / api が
 乗っ取られても、コードや `config/`（`rules.yaml`・`safety.yaml`・`fan-policy.yaml`
@@ -207,7 +222,7 @@ DB の migration は、更新後に**最初にストアを開いたプロセス*
 ```bash
 sudo systemctl stop coldaisle-rollup.timer coldaisle-report.timer
 sudo systemctl stop coldaisle-daemon coldaisle-api coldaisle-telemetry coldaisle-slackbot   # 常駐させている他の書き手も
-# ここでコードを更新する（git pull と venv の同期）
+# ここでコードを更新する（git pull と venv の同期。同期の後に 2 節の .lock の chmod と find もやり直す）
 # unit が増えた版へ上げるときは、ここで置いて有効にする（下の注記。例は 0117 の telemetry）
 sudo cp /opt/coldaisle/deploy/systemd/coldaisle-telemetry.service /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -1023,8 +1038,14 @@ Registry と制御設定への書き込み、root。artifact の本体は `raise
 
    ```bash
    sudo install -o root -g coldaisle-registry -m 0660 /dev/null /var/lib/coldaisle-registry/.registry.lock
+   sudo chmod 0660 /var/lib/coldaisle-registry/.registry.lock   # mask を rw- にする（下の注記）
    sudo setfacl -m g:coldaisle-authority:r-- /var/lib/coldaisle-registry/.registry.lock
    ```
+
+   - **`install -m 0660` の後に `chmod 0660` を掛け直します。** 親（Registry の root）の default ACL
+     （`default:group::rwx`）が新しいファイルに写り、`install` の mode を当てた後も `-rw-rwx---`・`mask::rwx`
+     のまま残ることがあります（#217 の C1 で見つかった）。`chmod` が mask を `rw-` にし、手順 8 の期待の形
+     （`-rw-rw----+`・`mask::rw-`）になります
 
    - 承認者に要るのは `r` だけです。`coldaisle-authority raise` は lock を `O_RDONLY` で開いて `flock` だけを
      取ります（0104 §5 の 5）
@@ -1123,7 +1144,7 @@ Registry と制御設定への書き込み、root。artifact の本体は `raise
    ください。書き手は lock を `O_RDWR` で開くので、グループ `coldaisle-registry` の書き込みが削られると Registry の
    書き込みがすべて lock を開くところで失敗します（承認者の `group:coldaisle-authority:r--` は mask `rw-` の下でも `r` のまま効く）。
    Registry の root は `drwxrws---+`・`root:coldaisle-registry`、lock は `-rw-rw----+`・`root:coldaisle-registry`
-   であること
+   であること（lock が `-rw-rwx---+`・`mask::rwx` なら、手順 4 の `chmod 0660` が抜けています。掛けてから見直します）
 
 9. **実機での確認**（0104 §2.9・0134 §2.4 / §2.5。段階 C。**人が行います**）。どれか1つでも期待と違えば `raise` は使いません
 
@@ -1297,6 +1318,10 @@ Registry と制御設定への書き込み、root。artifact の本体は `raise
       if (: >> "$c/model-registry.yaml") 2>/dev/null; then echo "書ける: $c/model-registry.yaml"; fi
       ```
 
+      - **始める前に**、2 節の `sudo find /opt/coldaisle /opt/coldaisle-python -perm -o+w ! -type l` が何も出さない
+        ことを見ます。uv が作るロック用の空ファイル（`/opt/coldaisle/.venv/.lock`・`/opt/coldaisle-python/.lock`）が
+        `0666` のままだと、この 6 で「書ける」と出ます（#217 の C1 で見つかった）。出たら 2 節の `chmod 0644` を掛けてから
+        6 を行います
       - 「書ける」「読めない」「解決できない symlink」が1行でも出たら C1 は失敗で、本番の `raise` は使いません
       - `roots.txt` には `/opt/coldaisle` と interpreter の置き場所（2 節。システムの Python か
         `/opt/coldaisle-python`）以外の場所も出ることがあります（Ubuntu のシステムの Python では、標準ライブラリの
@@ -1582,7 +1607,8 @@ unit の `ExecStart=` は、以前のテンプレートでは console script（`
 > 起動の形と `sys.path` が証明書の実行環境の指紋に入るので、切り替えの前に作った証明書は合いません
 > （合わなければ B0 に倒れるだけで、冷却の制御は変わりません）。
 
-1. `/opt/coldaisle` を更新し、root で venv を同期します（2 節と同じ形。`uv sync --no-dev`）
+1. `/opt/coldaisle` を更新し、root で venv を同期します（2 節と同じ形。`uv sync --no-dev`）。
+   同期の後に、2 節の `.lock` の `chmod 0644` と `find`（何も出ないこと）もやり直します
 2. **置いてある unit だけ**を置き直して読み込ませます。worker の unit をまだ置いていない導入先（6.8 の前）では
    fand の unit だけが対象です（ここで worker の unit を新しく置きません。6.8 の手順で置きます）。
    下の `units` は、`/etc/systemd/system/` に置いてある unit の名前だけを集めます。3〜5 も同じ shell で続けます。
