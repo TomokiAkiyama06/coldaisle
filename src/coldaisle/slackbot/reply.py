@@ -2,6 +2,7 @@
 
 - 通知を起こす記法（`<!channel>` `<!here>` `<@U…>` など）と `<…|…>` のリンクを取り除く
 - Markdown の太字 `**…**` を Slack の mrkdwn の太字 `*…*` に直す（#379）
+- 太字の `*` が日本語の文字に接するときは空白を挟む（#443）
 - `&` `<` `>` を Slack の規則でエスケープする
 - 1 投稿の長さで切る
 - ツールの結果に無い数値があれば末尾に未検証の印を付ける（答えは捨てない。0168 §5 の 5）
@@ -68,6 +69,28 @@ _STRAY_BOLD = re.compile(r"(?<![0-9])\*\*|\*\*(?![0-9])")
 **ツールの結果に無い数値**ができてしまい、数値の検査（検査は直す前の文で行う）をすり抜ける。
 """
 
+_SLACK_BOLD = re.compile(r"\*(?=[^\s*])([^*\n]+?)(?<=[^\s*])\*")
+"""mrkdwn の太字 `*…*`（1 行の中で、内側の両端が空白でないもの）。"""
+
+
+def _pad_bold(match: re.Match[str]) -> str:
+    """外側が空白でない ASCII 以外の文字（`、` や日本語）なら、その側に空白を挟む（#443）。
+
+    Slack の `*…*` は外側が空白・行の端などのときだけ太字になり、`、*724 rpm*` は
+    `*` が記号のまま出る。ASCII の英数字に接するもの（`2*3*4`）は太字の意図ではないので
+    触らない。空白を足すだけなので数値は増えない（数値の検査は直す前の文で行う）。
+    """
+    text = match.string
+    start, end = match.span()
+    before = " " if start > 0 and _needs_space(text[start - 1]) else ""
+    after = " " if end < len(text) and _needs_space(text[end]) else ""
+    return f"{before}{match.group(0)}{after}"
+
+
+def _needs_space(char: str) -> bool:
+    return not char.isspace() and not char.isascii()
+
+
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 _PARTIAL_ENTITY = re.compile(r"&[a-z]{0,3}$")
@@ -90,6 +113,7 @@ def sanitize(text: str) -> str:
     # `*` が 1 つだけ残る。エスケープは `*` を変えないので、その前でも後でも同じ
     cleaned = _MARKDOWN_BOLD.sub(r"*\1*", cleaned)
     cleaned = _STRAY_BOLD.sub("", cleaned)
+    cleaned = _SLACK_BOLD.sub(_pad_bold, cleaned)
     return cleaned.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").strip()
 
 
