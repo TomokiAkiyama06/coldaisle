@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self, cast
@@ -37,7 +39,7 @@ from coldaisle.control.schema import (
 from coldaisle.control.schema import ZoneExcitationMode as ZoneExcitationMode
 from coldaisle.measurement import validate_metric
 
-CONTROL_CONFIG_VERSION: Literal[18] = 18
+CONTROL_CONFIG_VERSION: Literal[19] = 19
 """4ファイルを束ねた Control Config の版。
 
 - v11（#81 / 決定記録 0073 §2.1）: ``air-balance.yaml``（v2）を4つ目のファイルにした。
@@ -63,9 +65,13 @@ CONTROL_CONFIG_VERSION: Literal[18] = 18
   （0156 §2.6 / §5 の 3）
 - v18（#84 / 決定記録 0185 §2.4）: ``fan-policy.yaml`` を v14 にした（``zone_excitation``。
   **必須**。v13 以前を補完しない）。``mode: "off"`` の間は運転を変えない
+- v19（#288 / 決定記録 0193 §2.2）: ``fan-policy.yaml`` を v15 にした（``workload_regime`` の
+  ``max_snapshot_gap_ms`` を ``max_snapshot_gap_ticks``（``safety.tick_ms`` に対する比）へ
+  置き換えた。v14 以前を換算しない）。
+  ``floor(max_snapshot_gap_ticks * safety.tick_ms) <= minimum_observation_ms`` を一括検証で確かめる
 """
 FAN_HARDWARE_CONFIG_VERSION: Literal[2] = 2
-FAN_POLICY_CONFIG_VERSION: Literal[14] = 14
+FAN_POLICY_CONFIG_VERSION: Literal[15] = 15
 SAFETY_CONFIG_VERSION: Literal[5] = 5
 CONFIG_FILENAMES = {
     "fan_hardware": "fan-hardware.yaml",
@@ -1262,6 +1268,19 @@ class WorkloadPowerBand(_ConfigModel):
         return self
 
 
+def regime_gap_threshold_ms(max_snapshot_gap_ticks: float, tick_period_ms: int) -> int:
+    """Workload Regime の snapshot の間隔の閾値（整数 ms）。決定記録 0193 §2.1。
+
+    ``floor(max_snapshot_gap_ticks * tick_period_ms)``。推定器は構築時に 1 回だけ計算し、
+    tick ごとに浮動小数の比較をしない。設定の一括検証も同じ関数を使う。
+
+    積は設定に書いた 10 進の値で計算する。2 進の浮動小数の積では ``1.15 * 100`` が
+    ``114.999…`` になり、人が読む ``floor`` と 1 ms ずれるため（``repr`` は読んだ値を復元する
+    最短の 10 進表記なので、YAML に書いた値と一致する）。
+    """
+    return math.floor(Decimal(repr(max_snapshot_gap_ticks)) * tick_period_ms)
+
+
 class WorkloadRegimeConfig(_ConfigModel):
     """#87 の観測窓・遷移時間・Power 閾値。将来時間の予測値は持たない。"""
 
@@ -1274,7 +1293,13 @@ class WorkloadRegimeConfig(_ConfigModel):
     cooldown_ms: PositiveMilliseconds
     minimum_transition_ms: PositiveMilliseconds
     confidence_full_window_ms: PositiveMilliseconds
-    max_snapshot_gap_ms: PositiveMilliseconds
+    max_snapshot_gap_ticks: Annotated[float, Field(gt=1.0, allow_inf_nan=False)]
+    """前の snapshot との間隔の上限を ``safety.tick_ms`` に対する比で書く（決定記録 0193 §2.1）。
+
+    閾値は ``floor(比 * tick_ms)`` の整数 ms で、間隔がそれより**大きい**と推定器を初期化する。
+    1 以下だと揺れの無い tick でも初期化しうるので拒否する（0193 §2.2）。``minimum_observation_ms``
+    との関係は ``tick_ms`` が ``safety.yaml`` にあるので ``ControlConfig`` の一括検証で確かめる。
+    """
 
     @model_validator(mode="after")
     def _windows_support_every_duration(self) -> Self:
@@ -1293,8 +1318,6 @@ class WorkloadRegimeConfig(_ConfigModel):
             raise ValueError(
                 f"workload regime の期間は history_window_ms 以下にする: {sorted(too_long)}"
             )
-        if self.max_snapshot_gap_ms > self.minimum_observation_ms:
-            raise ValueError("max_snapshot_gap_ms は minimum_observation_ms 以下にする")
         required_for_sustained = (
             self.minimum_observation_ms + self.sustained_after_ms + self.minimum_transition_ms
         )
@@ -1423,9 +1446,11 @@ class ZoneExcitationConfig(_ConfigModel):
 
 
 class FanPolicyConfig(_ConfigModel):
-    schema_version: Literal[14]
+    schema_version: Literal[15]
     """v13（#288 / 決定記録 0156 §2.1）で ``supervisor.workload_hint.monotonicity_gate``
-    を足した。v14（#84 / 決定記録 0185 §2.4）で ``zone_excitation`` を足した（必須）。"""
+    を足した。v14（#84 / 決定記録 0185 §2.4）で ``zone_excitation`` を足した（必須）。
+    v15（#288 / 決定記録 0193 §2.2）で ``workload_regime.max_snapshot_gap_ms`` を
+    ``max_snapshot_gap_ticks`` に置き換えた（v14 を換算しない）。"""
     fallback_curve: Annotated[
         tuple[FallbackPoint, ...], BeforeValidator(_yaml_sequence_to_tuple), Field(min_length=2)
     ]
@@ -1597,6 +1622,23 @@ class ControlConfig(_ConfigModel):
                 "mpc.max_source_age_ms は 2 * safety.tick_ms + mpc.period_ms + mpc.budget_ms "
                 f"以上にする: max_source_age_ms={mpc.max_source_age_ms.value}; "
                 f"required>={required}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _regime_gap_threshold_fits_minimum_observation(self) -> Self:
+        # 旧 v14 の `max_snapshot_gap_ms <= minimum_observation_ms` を、tick の比に置き換えた後も
+        # 同じ不変条件として保つ（決定記録 0193 §2.2）。閾値の計算は推定器と同じ関数で行う。
+        regime = self.policy.workload_regime
+        threshold_ms = regime_gap_threshold_ms(
+            regime.max_snapshot_gap_ticks, self.safety.tick_ms.value
+        )
+        if threshold_ms > regime.minimum_observation_ms:
+            raise ValueError(
+                "floor(workload_regime.max_snapshot_gap_ticks * safety.tick_ms) は "
+                "workload_regime.minimum_observation_ms 以下にする: "
+                f"threshold_ms={threshold_ms}; "
+                f"minimum_observation_ms={regime.minimum_observation_ms}"
             )
         return self
 

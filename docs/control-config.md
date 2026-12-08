@@ -176,6 +176,39 @@ Model を Production へ昇格させても authority は動かない（#104 と 
 v8からv9へは `authority_rollout` を追加してから `schema_version: 9` へ上げる。
 v1〜v8は自動補完せず起動前に拒否する。
 
+## Control Config v19 と `fan-policy.yaml` v15（#288 / 決定記録 0193）
+
+束ねた版 `CONTROL_CONFIG_VERSION` を 18 → 19 に上げ、`fan-policy.yaml` を schema version 14 → 15 にした
+（ほかのファイルの版は変えない。`fan-hardware.yaml` 2、`safety.yaml` 5、`air-balance.yaml` 2）。
+v15 は `workload_regime.max_snapshot_gap_ms` を廃し、`safety.tick_ms` に対する比 `max_snapshot_gap_ticks` に置き換える。
+
+```yaml
+workload_regime:
+  # ...（ほかの鍵は v14 と同じ）
+  max_snapshot_gap_ticks: 1.5   # 前の snapshot との間隔の上限を tick_ms の何倍かで書く。1 より大きい有限の数
+```
+
+- 推定器（`control/supervisor/regime.py`）は構築時に閾値 `floor(max_snapshot_gap_ticks * tick_ms)`（整数 ms）を 1 回だけ作り、
+  間隔がそれより**大きい**（`>`）と推定器を初期化する。`tick_ms` は fand が検証済みの `safety.tick_ms` を渡す
+  （`ControlLoop.tick_period_ms` と同じ値）。積は設定に書いた 10 進の値で計算する（`1.15 * 100` は 115）
+- 1.5・`tick_ms` 1000 なら閾値は 1500 ms。fand の起床の遅れと ms への切り捨てで生じる 999 / 1001 ms の揺れでは初期化せず、
+  1501 ms 以上（tick が 1 つ欠けた 2000 ms 前後を含む）では今どおり初期化する（跨いだ平滑化窓・latch・確定済み Regime を引き継がない）
+- 検証: `max_snapshot_gap_ticks > 1`（1 以下だと揺れの無い tick でも初期化しうる）。v14 の `max_snapshot_gap_ms <= minimum_observation_ms` は、
+  `tick_ms` が `safety.yaml` にあるので束ねた検証の `floor(max_snapshot_gap_ticks * safety.tick_ms) <= minimum_observation_ms` へ移した
+  （`safety.yaml` の `tick_ms` だけを延ばしても拒む）。上限（`< 2`）は強制しない（0193 §5 の 3）
+- 誤りはどれも Control Config の不正（`config_invalid` の全 zone Max）。黙って既定値を使わない。コードに既定値を持たない
+- 欄を変えたので `fan-policy.yaml` の hash が変わる。authority の照合（0090）で、承認のときと設定が違えば Baseline より上を
+  有効にしない（いまは shadow なので影響しない）。decision trace の形（ControlTick の版）は変えない
+- いまの導入先で Regime は Fan に効かない（Gate は Baseline を選び、`workload_regime` は 0119 で `provisional`）。Fan の demand は変わらない
+
+**移行手順**: v14 を v15 として読まない（読み込み時に拒否する）。v14 の `max_snapshot_gap_ms` を比へ自動換算しない
+（導入先の 1000 / `tick_ms` 1000 は比 1.0 になり、`> 1` で拒否されるか、通すなら症状が残るため。0193 §4）。
+
+1. 運用の `fan-policy.yaml` の `workload_regime` から `max_snapshot_gap_ms` を消し、`max_snapshot_gap_ticks: 1.5` を足し、
+   `schema_version: 15` へ上げる。v14 のまま・`max_snapshot_gap_ms` が残った v15・`max_snapshot_gap_ticks` を欠く v15 はどれも拒否され、
+   `config_invalid` の全 zone Max で止まる
+2. 新しいコードへ更新して再起動する（導入先への反映は実装のマージの後に別の記録で行う。0193 §5）
+
 ## Control Config v18 と `fan-policy.yaml` v14（#84 / 決定記録 0185 §2.4 / 0186）
 
 束ねた版 `CONTROL_CONFIG_VERSION` を 17 → 18 に上げ、`fan-policy.yaml` を schema version 13 → 14 にした

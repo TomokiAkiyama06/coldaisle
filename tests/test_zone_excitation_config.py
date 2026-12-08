@@ -29,8 +29,8 @@ def load(tmp_path: Path, block: dict[str, Any] | None) -> ControlConfig:
 
 
 def test_versions_were_raised() -> None:
-    assert FAN_POLICY_CONFIG_VERSION == 14
-    assert CONTROL_CONFIG_VERSION == 18
+    assert FAN_POLICY_CONFIG_VERSION == 15
+    assert CONTROL_CONFIG_VERSION == 19
 
 
 def test_block_is_required(tmp_path: Path) -> None:

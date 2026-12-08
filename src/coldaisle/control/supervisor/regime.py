@@ -19,7 +19,11 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field
 
 from coldaisle.clock import Clock
-from coldaisle.control.config import WorkloadPowerBand, WorkloadRegimeConfig
+from coldaisle.control.config import (
+    WorkloadPowerBand,
+    WorkloadRegimeConfig,
+    regime_gap_threshold_ms,
+)
 from coldaisle.control.schema import WorkloadRegime
 from coldaisle.control.state import ControlStateSnapshot
 from coldaisle.metrics import MetricCatalog
@@ -119,10 +123,34 @@ class WorkloadRegimeState:
 class WorkloadRegimeEstimator:
     """snapshot を1件ずつ進め、呼出し頻度に依存しない Regime 遷移を返す。"""
 
-    def __init__(self, config: WorkloadRegimeConfig, catalog: MetricCatalog, clock: Clock) -> None:
+    def __init__(
+        self,
+        config: WorkloadRegimeConfig,
+        catalog: MetricCatalog,
+        clock: Clock,
+        *,
+        tick_period_ms: int,
+    ) -> None:
+        """``tick_period_ms`` は検証済みの ``safety.tick_ms``（決定記録 0193 §2.3）。
+
+        推定器は ``SafetyConfig`` を import せず整数だけを受け取り、snapshot の間隔の閾値
+        ``floor(max_snapshot_gap_ticks * tick_period_ms)`` を構築時に 1 回だけ計算する。
+        """
+        if isinstance(tick_period_ms, bool) or not isinstance(tick_period_ms, int):
+            raise TypeError("tick_period_ms は整数にする")
+        if tick_period_ms <= 0:
+            raise ValueError("tick_period_ms は正にする")
         self._validate_metric_units(config, catalog)
         self._config = config
         self._clock = clock
+        self._max_snapshot_gap_ms = regime_gap_threshold_ms(
+            config.max_snapshot_gap_ticks, tick_period_ms
+        )
+
+    @property
+    def max_snapshot_gap_ms(self) -> int:
+        """これより大きい間隔の後は推定器を初期化する閾値（整数 ms。0193 §2.1）。"""
+        return self._max_snapshot_gap_ms
 
     @staticmethod
     def initial_state() -> WorkloadRegimeState:
@@ -166,7 +194,7 @@ class WorkloadRegimeEstimator:
         gpu_power = self._power(snapshot, self._config.gpu_power.metric)
         gap = (
             state.previous_mono_ms is not None
-            and mono_ms - state.previous_mono_ms > self._config.max_snapshot_gap_ms
+            and mono_ms - state.previous_mono_ms > self._max_snapshot_gap_ms
         )
         if cpu_power is None or gpu_power is None or gap:
             state = WorkloadRegimeState(previous_mono_ms=mono_ms)
