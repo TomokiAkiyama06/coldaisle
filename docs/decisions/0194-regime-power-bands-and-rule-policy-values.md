@@ -13,7 +13,7 @@
   [0133](0133-workload-hint-stage-b-prior-rollout.md) §1 / §2.3 / §2.6（B1 の前提に RulePolicy の本番値） /
   [0151](0151-load-state-distribution-cli.md) §4（Regime を負荷の主軸にしない理由） /
   [0162](0162-hint-b1-shadow-solver-open-points.md) /
-  0193（`max_snapshot_gap_ms` の判定を tick の揺れに強くする。別の PR で提案中） /
+  [0193](0193-regime-snapshot-gap-in-ticks.md)（`max_snapshot_gap_ms` の判定を tick の揺れに強くする） /
   `docs/control-config.md`（`workload_regime` v4・`supervisor` v5）/ AGENTS.md「絶対に守るルール」4・5・9
 - **対象 Issue**: #288
 
