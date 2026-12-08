@@ -145,7 +145,7 @@ class PowerBand(_Strict):
     below_w: ConfigValue[FiniteFloat] | None = None
 
 
-def _check_bands(names: list[str], uppers: list[float | None], *, what: str) -> None:
+def check_bands(names: list[str], uppers: list[float | None], *, what: str) -> None:
     if any(upper is None for upper in uppers[:-1]) or uppers[-1] is not None:
         raise ValueError(f"{what} は最後の帯だけ上限を持たない形にする")
     finite = [upper for upper in uppers[:-1] if upper is not None]
@@ -170,7 +170,7 @@ class WorkloadBands(_Strict):
     @model_validator(mode="after")
     def _bands_are_ordered(self) -> Self:
         for what, bands in (("cpu_power", self.cpu_power), ("gpu_power", self.gpu_power)):
-            _check_bands(
+            check_bands(
                 [band.name for band in bands],
                 [None if band.below_w is None else band.below_w.value for band in bands],
                 what=f"workload_bands.{what}",
@@ -236,7 +236,7 @@ class ThermalEvaluationConfig(_Strict):
             raise ValueError("quantiles は重複なしの昇順にする")
         if self.gate.underprediction.quantile.value not in self.quantiles:
             raise ValueError("gate.underprediction.quantile は quantiles のどれかにする")
-        _check_bands(
+        check_bands(
             [band.name for band in self.room_temperature_bands],
             [
                 None if band.below_c is None else band.below_c.value
@@ -288,16 +288,25 @@ def parse_evaluation_config(payload: bytes) -> ThermalEvaluationConfig:
 
     評価の CLI と段 2 の validate が同じ関数で読む（0172 §2.7 の 3）。
     """
+    loaded = load_unique_key_yaml_mapping(payload)
+    try:
+        return ThermalEvaluationConfig.model_validate(loaded)
+    except ValidationError as error:
+        raise ValueError(f"評価の設定の形が違う: {error}") from error
+
+
+def load_unique_key_yaml_mapping(payload: bytes) -> dict[str, Any]:
+    """評価の設定の bytes を、重複した鍵を拒否して読み、list を tuple にした辞書を返す。
+
+    ``coldaisle-ood-evaluate`` の設定（0191 §2.3）も同じ読み方をする。
+    """
     try:
         loaded: object = yaml.load(payload.decode("utf-8"), Loader=_UniqueKeySafeLoader)
     except (yaml.YAMLError, UnicodeDecodeError, RecursionError) as error:
         raise ValueError(f"評価の設定を読めない: {error}") from error
     if not isinstance(loaded, dict):
         raise ValueError("評価の設定が辞書ではない")
-    try:
-        return ThermalEvaluationConfig.model_validate(_tuples(loaded))
-    except ValidationError as error:
-        raise ValueError(f"評価の設定の形が違う: {error}") from error
+    return {key: _tuples(value) for key, value in loaded.items()}
 
 
 def band_of(value: float, bands: tuple[tuple[str, float | None], ...]) -> str:
