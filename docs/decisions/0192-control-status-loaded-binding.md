@@ -1,7 +1,7 @@
 # 決定記録 0192: `coldaisle-control status` に、fand が起動時に束縛した artifact と Control Config と照合の上限を出す
 
 - **種別**: Decision Record
-- **Status**: Proposed
+- **Status**: FINAL（2026-12-08、リポジトリ所有者の承認。§5 の 1〜6 はすべて推奨の (a)）
 - **Date**: 2026-12-01
 - **Supersedes**: なし（[0072](0072-control-admin-entry.md) §2.7 の `status` が返す欄に欄を足すだけ。既存の欄・要求の形・
   プロトコルの版は変えない。0089 / 0090 の照合の規則も変えない）
@@ -168,7 +168,7 @@
 - **`supervisor_policy` の artifact も出す**: authority を渡す経路がまだ無く（0089 §5 の 2）、照合していない値を
   「authority の照合の対象」に見える形で並べると誤読を招く（§5 の 1）
 
-## 5. 未決事項（所有者の判断）
+## 5. 所有者の判断（2026-12-08。すべて (a) を選んだ）
 
 | # | 論点 | 選択肢 | 推奨 |
 |---|---|---|---|
