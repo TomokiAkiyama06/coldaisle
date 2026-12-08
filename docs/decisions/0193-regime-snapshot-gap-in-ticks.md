@@ -1,7 +1,7 @@
 # 決定記録 0193: Workload Regime の snapshot の間隔の判定を tick_ms に対する比にし、1 ms の揺れで初期化しない
 
 - **種別**: Decision Record
-- **Status**: Proposed
+- **Status**: FINAL（2026-12-08、リポジトリ所有者の承認。§5 の 1〜6 はすべて推奨の案）
 - **Date**: 2026-12-08
 - **Supersedes**: なし
 - **関連**: [`0027-fan-control-architecture.md`](0027-fan-control-architecture.md)、
@@ -148,7 +148,7 @@ v14 の `max_snapshot_gap_ms` を比へ自動換算しない（§4）。移行�
   また snapshot の `monotonic_ms` は trace の形で、変えると影響が広い
 - **初期化しても latch・確定済み Regime だけは引き継ぐ**: 本当の欠けでも未知の状態を引き継ぐので、ルール 4 に反する
 
-## 5. 未決事項（人間の判断点）
+## 5. 所有者の判断（2026-12-08 にすべて推奨の案を選んだ）
 
 各行の先頭が推奨。
 
