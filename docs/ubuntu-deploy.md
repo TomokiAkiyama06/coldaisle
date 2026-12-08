@@ -1038,14 +1038,15 @@ Registry と制御設定への書き込み、root。artifact の本体は `raise
 
    ```bash
    sudo install -o root -g coldaisle-registry -m 0660 /dev/null /var/lib/coldaisle-registry/.registry.lock
-   sudo chmod 0660 /var/lib/coldaisle-registry/.registry.lock   # mask を rw- にする（下の注記）
    sudo setfacl -m g:coldaisle-authority:r-- /var/lib/coldaisle-registry/.registry.lock
+   sudo chmod 0660 /var/lib/coldaisle-registry/.registry.lock   # mask を rw- にする。setfacl の後に（下の注記）
    ```
 
-   - **`install -m 0660` の後に `chmod 0660` を掛け直します。** 親（Registry の root）の default ACL
+   - **`setfacl` の後に `chmod 0660` を掛け直します。** 親（Registry の root）の default ACL
      （`default:group::rwx`）が新しいファイルに写り、`install` の mode を当てた後も `-rw-rwx---`・`mask::rwx`
      のまま残ることがあります（#217 の C1 で見つかった）。`chmod` が mask を `rw-` にし、手順 8 の期待の形
-     （`-rw-rw----+`・`mask::rw-`）になります
+     （`-rw-rw----+`・`mask::rw-`）になります。**順番を逆にしません。** `setfacl -m` は mask を所有グループと
+     名前付きの項目の和から計算し直すので、`chmod` の後に `setfacl` を掛けると `group::rwx` から `mask::rwx` に戻ります
 
    - 承認者に要るのは `r` だけです。`coldaisle-authority raise` は lock を `O_RDONLY` で開いて `flock` だけを
      取ります（0104 §5 の 5）
@@ -1144,7 +1145,7 @@ Registry と制御設定への書き込み、root。artifact の本体は `raise
    ください。書き手は lock を `O_RDWR` で開くので、グループ `coldaisle-registry` の書き込みが削られると Registry の
    書き込みがすべて lock を開くところで失敗します（承認者の `group:coldaisle-authority:r--` は mask `rw-` の下でも `r` のまま効く）。
    Registry の root は `drwxrws---+`・`root:coldaisle-registry`、lock は `-rw-rw----+`・`root:coldaisle-registry`
-   であること（lock が `-rw-rwx---+`・`mask::rwx` なら、手順 4 の `chmod 0660` が抜けています。掛けてから見直します）
+   であること（lock が `-rw-rwx---+`・`mask::rwx` なら、手順 4 の `chmod 0660` が抜けているか、`setfacl` より前に掛けています。`chmod 0660` を掛けてから見直します）
 
 9. **実機での確認**（0104 §2.9・0134 §2.4 / §2.5。段階 C。**人が行います**）。どれか1つでも期待と違えば `raise` は使いません
 
