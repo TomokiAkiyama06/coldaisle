@@ -1647,7 +1647,14 @@ def _build_loop(
             # 起動時の registry の `supervisor_policy` の production（文字列から作らない。0074 §5）
             expected_rl_identity=registry_binding.expected_rl_identity,
         ),
-        regime=WorkloadRegimeEstimator(control.policy.workload_regime, catalog, clock),
+        # 間隔の閾値は tick の比で決まる。`ControlLoop.tick_period_ms` と同じ検証済みの値を渡す
+        # （出どころは 1 つ。決定記録 0193 §2.3）
+        regime=WorkloadRegimeEstimator(
+            control.policy.workload_regime,
+            catalog,
+            clock,
+            tick_period_ms=control.safety.tick_ms.value,
+        ),
         # **Learned の経路は提案の口・状態の口・送り出しの口を同じ object から渡す**（0077 §2.2）。
         # worker の提案が出せるのは requested まで。Guard と Critical Safety は迂回できない。
         learned_source=_learned_port(learned),

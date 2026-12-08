@@ -8,6 +8,7 @@ import pytest
 
 from coldaisle.clock import SimulatedClock
 from coldaisle.control import WorkloadPowerBand, WorkloadRegime, WorkloadRegimeConfig
+from coldaisle.control.config import regime_gap_threshold_ms
 from coldaisle.control.state import (
     ControlStateSnapshot,
     SnapshotSignal,
@@ -25,6 +26,8 @@ from coldaisle.store.models import Quality
 BASE_TS_MS = 1_800_000_000_000
 CPU_METRIC = "power.cpu.package"
 GPU_METRIC = "power.gpu.0"
+TICK_MS = 1_000
+"""``safety.tick_ms`` に当たる値。間隔の閾値は ``max_snapshot_gap_ticks`` との積（0193）。"""
 
 
 def config() -> WorkloadRegimeConfig:
@@ -46,7 +49,7 @@ def config() -> WorkloadRegimeConfig:
         cooldown_ms=3_000,
         minimum_transition_ms=1_000,
         confidence_full_window_ms=10_000,
-        max_snapshot_gap_ms=1_000,
+        max_snapshot_gap_ticks=1.5,
     )
 
 
@@ -84,14 +87,20 @@ def snapshot(
     gpu_w: float | None,
     cpu_quality: Quality | None = None,
     gpu_quality: Quality | None = None,
+    monotonic_ms: int | None = None,
 ) -> ControlStateSnapshot:
+    """``second`` 秒目の snapshot。
+
+    ``monotonic_ms`` を渡すと ms 単位の時刻で作る（tick の揺れ用）。
+    """
+    mono_ms = second * 1_000 if monotonic_ms is None else monotonic_ms
     cpu_signal = signal(CPU_METRIC, cpu_w, cpu_quality)
     gpu_signal = signal(GPU_METRIC, gpu_w, gpu_quality)
     missing = not cpu_signal.available or not gpu_signal.available
     return ControlStateSnapshot(
         tick_id=second,
-        ts_ms=BASE_TS_MS + second * 1_000,
-        monotonic_ms=second * 1_000,
+        ts_ms=BASE_TS_MS + mono_ms,
+        monotonic_ms=mono_ms,
         signals=(cpu_signal, gpu_signal),
         derived=(),
         trends=(),
@@ -102,7 +111,9 @@ def snapshot(
 
 def estimate(history: list[ControlStateSnapshot]):
     clock = SimulatedClock(history[-1].ts_ms if history else BASE_TS_MS)
-    return WorkloadRegimeEstimator(config(), catalog(), clock).estimate(history)
+    return WorkloadRegimeEstimator(config(), catalog(), clock, tick_period_ms=TICK_MS).estimate(
+        history
+    )
 
 
 def test_missing_or_short_history_is_unknown_instead_of_normal_load() -> None:
@@ -293,14 +304,22 @@ def test_same_mock_replay_and_clock_produce_the_same_transition() -> None:
     first_clock = SimulatedClock(history[-1].ts_ms)
     second_clock = SimulatedClock(history[-1].ts_ms)
 
-    first = WorkloadRegimeEstimator(config(), catalog(), first_clock).estimate(history)
-    second = WorkloadRegimeEstimator(config(), catalog(), second_clock).estimate(tuple(history))
+    first = WorkloadRegimeEstimator(
+        config(), catalog(), first_clock, tick_period_ms=TICK_MS
+    ).estimate(history)
+    second = WorkloadRegimeEstimator(
+        config(), catalog(), second_clock, tick_period_ms=TICK_MS
+    ).estimate(tuple(history))
     first_transitions = [
-        WorkloadRegimeEstimator(config(), catalog(), first_clock).estimate(history[:end]).regime
+        WorkloadRegimeEstimator(config(), catalog(), first_clock, tick_period_ms=TICK_MS)
+        .estimate(history[:end])
+        .regime
         for end in range(1, len(history) + 1)
     ]
     second_transitions = [
-        WorkloadRegimeEstimator(config(), catalog(), second_clock).estimate(history[:end]).regime
+        WorkloadRegimeEstimator(config(), catalog(), second_clock, tick_period_ms=TICK_MS)
+        .estimate(history[:end])
+        .regime
         for end in range(1, len(history) + 1)
     ]
 
@@ -317,7 +336,9 @@ def test_wall_clock_is_only_recorded_and_never_used_for_elapsed_time() -> None:
     history = [snapshot(second, cpu_w=10.0, gpu_w=20.0) for second in range(4)]
     clock = SimulatedClock(BASE_TS_MS - 1)
 
-    result = WorkloadRegimeEstimator(config(), catalog(), clock).estimate(history)
+    result = WorkloadRegimeEstimator(config(), catalog(), clock, tick_period_ms=TICK_MS).estimate(
+        history
+    )
 
     assert result.regime is WorkloadRegime.IDLE
     assert result.computed_at_ms == BASE_TS_MS - 1
@@ -329,9 +350,9 @@ def test_out_of_order_monotonic_history_is_rejected() -> None:
         snapshot(0, cpu_w=10.0, gpu_w=20.0),
     ]
     with pytest.raises(ValueError, match="monotonic_ms"):
-        WorkloadRegimeEstimator(config(), catalog(), SimulatedClock(BASE_TS_MS + 1_000)).estimate(
-            history
-        )
+        WorkloadRegimeEstimator(
+            config(), catalog(), SimulatedClock(BASE_TS_MS + 1_000), tick_period_ms=TICK_MS
+        ).estimate(history)
 
 
 def test_power_metrics_must_be_distinct_known_watt_signals() -> None:
@@ -340,6 +361,7 @@ def test_power_metrics_must_be_distinct_known_watt_signals() -> None:
             config(),
             catalog(cpu_unit="C"),
             SimulatedClock(BASE_TS_MS),
+            tick_period_ms=TICK_MS,
         )
 
     missing_cpu = MetricCatalog(metrics={GPU_METRIC: MetricMeta(unit="W", label="GPU power")})
@@ -348,6 +370,7 @@ def test_power_metrics_must_be_distinct_known_watt_signals() -> None:
             config(),
             missing_cpu,
             SimulatedClock(BASE_TS_MS),
+            tick_period_ms=TICK_MS,
         )
 
 
@@ -374,7 +397,7 @@ def test_schmitt_latch_survives_deadband_longer_than_history_window(
 
 def test_latch_is_not_carried_across_a_gap_before_the_history_window() -> None:
     crossing = [snapshot(second, cpu_w=90.0, gpu_w=20.0) for second in range(2)]
-    # 5s の gap（max_snapshot_gap_ms=1s 超）の後は、跨いだ latch を引き継がない。
+    # 5s の gap（閾値 1.5 tick = 1500 ms 超）の後は、跨いだ latch を引き継がない。
     deadband = [snapshot(second, cpu_w=45.0, gpu_w=20.0) for second in range(7, 50)]
 
     result = estimate(crossing + deadband)
@@ -402,7 +425,10 @@ def step_all(
     history: list[ControlStateSnapshot], regime_config: WorkloadRegimeConfig | None = None
 ) -> list[WorkloadRegimeEstimate]:
     estimator = WorkloadRegimeEstimator(
-        regime_config or config(), catalog(), SimulatedClock(BASE_TS_MS)
+        regime_config or config(),
+        catalog(),
+        SimulatedClock(BASE_TS_MS),
+        tick_period_ms=TICK_MS,
     )
     state = estimator.initial_state()
     results = []
@@ -418,7 +444,9 @@ def random_history(length: int, seed: int) -> list[ControlStateSnapshot]:
     levels_cpu = (10.0, 45.0, 90.0)
     levels_gpu = (20.0, 70.0, 180.0)
     history: list[ControlStateSnapshot] = []
-    second = 0
+    # gap は比から求める（0193 §2.4）。閾値をちょうど 1 ms 超える間隔にする
+    gap_ms = regime_gap_threshold_ms(config().max_snapshot_gap_ticks, TICK_MS) + 1
+    mono_ms = 0
     cpu_w, gpu_w = levels_cpu[0], levels_gpu[0]
     while len(history) < length:
         if rng.random() < 0.08:
@@ -427,21 +455,24 @@ def random_history(length: int, seed: int) -> list[ControlStateSnapshot]:
             gpu_w = rng.choice(levels_gpu)
         roll = rng.random()
         if roll < 0.005:
-            second += 3  # max_snapshot_gap_ms を超える gap
+            mono_ms += gap_ms - TICK_MS  # 閾値を超える gap
+        tick = len(history)
         if roll > 0.995:
-            history.append(snapshot(second, cpu_w=cpu_w, gpu_w=None))
+            history.append(snapshot(tick, cpu_w=cpu_w, gpu_w=None, monotonic_ms=mono_ms))
         elif rng.random() < 0.1:
             # 1 tick だけの spike（minimum_transition_ms 未満）
-            history.append(snapshot(second, cpu_w=cpu_w, gpu_w=levels_gpu[2]))
+            history.append(snapshot(tick, cpu_w=cpu_w, gpu_w=levels_gpu[2], monotonic_ms=mono_ms))
         else:
-            history.append(snapshot(second, cpu_w=cpu_w, gpu_w=gpu_w))
-        second += 1
+            history.append(snapshot(tick, cpu_w=cpu_w, gpu_w=gpu_w, monotonic_ms=mono_ms))
+        mono_ms += TICK_MS
     return history
 
 
 def test_incremental_steps_equal_folding_the_whole_history() -> None:
     history = random_history(3_000, seed=87)
-    estimator = WorkloadRegimeEstimator(config(), catalog(), SimulatedClock(BASE_TS_MS))
+    estimator = WorkloadRegimeEstimator(
+        config(), catalog(), SimulatedClock(BASE_TS_MS), tick_period_ms=TICK_MS
+    )
     stepped = step_all(history)
 
     for end in range(0, len(history), 97):
@@ -457,7 +488,9 @@ def test_incremental_steps_equal_folding_the_whole_history() -> None:
 
 def test_checkpoint_size_is_bounded_by_the_smoothing_window() -> None:
     wide = config().model_copy(update={"activity_window_ms": 3_000})
-    estimator = WorkloadRegimeEstimator(wide, catalog(), SimulatedClock(BASE_TS_MS))
+    estimator = WorkloadRegimeEstimator(
+        wide, catalog(), SimulatedClock(BASE_TS_MS), tick_period_ms=TICK_MS
+    )
     state = estimator.initial_state()
     longest = 0
     for second in range(10_000):
@@ -471,7 +504,9 @@ def test_checkpoint_size_is_bounded_by_the_smoothing_window() -> None:
 
 
 def test_step_rejects_out_of_order_snapshots() -> None:
-    estimator = WorkloadRegimeEstimator(config(), catalog(), SimulatedClock(BASE_TS_MS))
+    estimator = WorkloadRegimeEstimator(
+        config(), catalog(), SimulatedClock(BASE_TS_MS), tick_period_ms=TICK_MS
+    )
     state, _ = estimator.step(estimator.initial_state(), snapshot(5, cpu_w=10.0, gpu_w=20.0))
 
     with pytest.raises(ValueError, match="monotonic_ms"):
@@ -492,3 +527,135 @@ def test_latch_published_and_cooldown_survive_past_the_window_when_stepping() ->
     assert all(result.regime is WorkloadRegime.SUSTAINED_CPU for result in results[8:60])
     assert results[60 + 2].regime is WorkloadRegime.COOLDOWN
     assert results[-1].regime is WorkloadRegime.IDLE
+
+
+# --- 決定記録 0193: snapshot の間隔を tick_ms の比で判定する -------------------------------
+
+
+def series_from_intervals(
+    intervals_ms: list[int], *, cpu_w: float = 90.0, gpu_w: float = 20.0
+) -> list[ControlStateSnapshot]:
+    """先頭を 0 ms とし、与えた間隔で並べた同じ負荷の snapshot 列。"""
+    mono_ms = 0
+    history = [snapshot(0, cpu_w=cpu_w, gpu_w=gpu_w, monotonic_ms=mono_ms)]
+    for index, interval in enumerate(intervals_ms, start=1):
+        mono_ms += interval
+        history.append(snapshot(index, cpu_w=cpu_w, gpu_w=gpu_w, monotonic_ms=mono_ms))
+    return history
+
+
+def reset_count(results: list[WorkloadRegimeEstimate]) -> int:
+    """推定器が初期化された回数（観測窓が 0 に戻った回数。先頭の 1 件は数えない）。"""
+    return sum(1 for result in results[1:] if result.evidence.observed_window_ms == 0)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_jitter_between_999_and_1001_ms_never_resets_and_reaches_sustained(seed: int) -> None:
+    rng = random.Random(seed)
+    # fand の起床の遅れと ms への切り捨てで、隣り合う tick の差は 999 / 1000 / 1001 ms に揺れる
+    intervals = [rng.choice((999, 1_001)) for _ in range(120)]
+    intervals[:6] = [999, 1_001, 1_001, 999, 1_001, 999]  # 交互も必ず含める
+    results = step_all(series_from_intervals(intervals))
+
+    assert reset_count(results) == 0
+    assert results[-1].regime is WorkloadRegime.SUSTAINED_CPU
+    assert results[-1].confidence == pytest.approx(1.0)
+
+
+def test_consecutive_1001_ms_intervals_do_not_reset() -> None:
+    # 閾値と tick の周期が同じ値だった旧設定（1000 / 1000）で初期化していた場合の回帰
+    results = step_all(series_from_intervals([1_001] * 60))
+
+    assert reset_count(results) == 0
+    assert results[-1].regime is WorkloadRegime.SUSTAINED_CPU
+    assert results[-1].confidence == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("interval_ms", [1_499, 1_500])
+def test_intervals_up_to_the_threshold_are_carried(interval_ms: int) -> None:
+    # 閾値は floor(1.5 * 1000) = 1500 ms。比較は `>` なので 1500 ちょうどは引き継ぐ
+    before = series_from_intervals([1_000] * 10)
+    after_ms = before[-1].monotonic_ms + interval_ms
+    results = step_all([*before, snapshot(11, cpu_w=90.0, gpu_w=20.0, monotonic_ms=after_ms)])
+
+    assert results[-1].evidence.observed_window_ms > 0
+    assert results[-2].regime is WorkloadRegime.SUSTAINED_CPU
+    assert results[-1].regime is WorkloadRegime.SUSTAINED_CPU
+
+
+@pytest.mark.parametrize("interval_ms", [1_501, 1_999, 2_000, 2_001, 5_000])
+def test_intervals_beyond_the_threshold_reset_the_estimator(interval_ms: int) -> None:
+    before = series_from_intervals([1_000] * 10)
+    after_ms = before[-1].monotonic_ms + interval_ms
+    results = step_all([*before, snapshot(11, cpu_w=90.0, gpu_w=20.0, monotonic_ms=after_ms)])
+
+    assert results[-2].regime is WorkloadRegime.SUSTAINED_CPU
+    assert results[-1].evidence.observed_window_ms == 0
+    assert results[-1].regime is WorkloadRegime.UNKNOWN
+    assert results[-1].confidence == 0.0
+
+
+def test_latch_is_not_carried_across_a_multi_tick_gap_with_the_ratio_setting() -> None:
+    crossing = series_from_intervals([1_000])
+    # 5000 ms（数 tick の欠け）の後は deadband で latch を引き継がない
+    start = crossing[-1].monotonic_ms + 5_000
+    deadband = [
+        snapshot(index, cpu_w=45.0, gpu_w=20.0, monotonic_ms=start + offset * 1_000)
+        for index, offset in enumerate(range(43), start=2)
+    ]
+    result = step_all(crossing + deadband)[-1]
+
+    assert result.regime is WorkloadRegime.UNKNOWN
+    assert result.reason is RegimeReason.AMBIGUOUS_POWER
+
+
+@pytest.mark.parametrize(
+    ("tick_ms", "ratio", "threshold_ms"),
+    [
+        (500, 1.5, 750),
+        (1_000, 1.25, 1_250),
+        (1_000, 1.5, 1_500),
+        (333, 1.5, 499),  # 499.5 の端数は切り捨てる
+        (100, 1.15, 115),  # 2 進の積（114.999…）でなく、書いた 10 進の値で切り捨てる
+    ],
+)
+def test_threshold_is_the_floor_of_ratio_times_tick(
+    tick_ms: int, ratio: float, threshold_ms: int
+) -> None:
+    regime_config = config().model_copy(update={"max_snapshot_gap_ticks": ratio})
+    estimator = WorkloadRegimeEstimator(
+        regime_config, catalog(), SimulatedClock(BASE_TS_MS), tick_period_ms=tick_ms
+    )
+
+    assert regime_gap_threshold_ms(ratio, tick_ms) == threshold_ms
+    assert estimator.max_snapshot_gap_ms == threshold_ms
+
+    first = snapshot(0, cpu_w=10.0, gpu_w=20.0, monotonic_ms=0)
+    state, _ = estimator.step(estimator.initial_state(), first)
+    _, carried = estimator.step(
+        state, snapshot(1, cpu_w=10.0, gpu_w=20.0, monotonic_ms=threshold_ms)
+    )
+    _, reset = estimator.step(
+        state, snapshot(1, cpu_w=10.0, gpu_w=20.0, monotonic_ms=threshold_ms + 1)
+    )
+    assert carried.evidence.observed_window_ms == threshold_ms
+    assert reset.evidence.observed_window_ms == 0
+
+
+@pytest.mark.parametrize("tick_ms", [0, -1000, True, 1000.0])
+def test_tick_period_must_be_a_positive_integer(tick_ms: object) -> None:
+    with pytest.raises((TypeError, ValueError), match="tick_period_ms"):
+        WorkloadRegimeEstimator(
+            config(),
+            catalog(),
+            SimulatedClock(BASE_TS_MS),
+            tick_period_ms=tick_ms,  # type: ignore[arg-type]
+        )
+
+
+def test_tick_period_is_keyword_only_and_required() -> None:
+    positional: object = WorkloadRegimeEstimator
+    with pytest.raises(TypeError):
+        positional(config(), catalog(), SimulatedClock(BASE_TS_MS), TICK_MS)  # type: ignore[operator]
+    with pytest.raises(TypeError):
+        positional(config(), catalog(), SimulatedClock(BASE_TS_MS))  # type: ignore[operator]

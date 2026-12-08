@@ -271,7 +271,7 @@ def valid_documents() -> dict[str, dict[str, object]]:
             "hardware_write_fail_exit_ms": provisional(5000),
         },
         "fan-policy.yaml": {
-            "schema_version": 14,
+            "schema_version": 15,
             "fallback_curve": [
                 {"temperature_c": 25.0, "demand": 0.3},
                 {"temperature_c": 80.0, "demand": 1.0},
@@ -343,7 +343,7 @@ def valid_documents() -> dict[str, dict[str, object]]:
                 "cooldown_ms": 30000,
                 "minimum_transition_ms": 1000,
                 "confidence_full_window_ms": 60000,
-                "max_snapshot_gap_ms": 1000,
+                "max_snapshot_gap_ticks": 1.5,
             },
             "gate_min_confidence": {
                 "limited": provisional(0.6),
@@ -411,13 +411,13 @@ def load_config(tmp_path: Path) -> ControlConfig:
 def test_complete_config_has_traceable_sources_and_is_not_actuation_ready(tmp_path: Path) -> None:
     config = load_config(tmp_path)
 
-    assert CONTROL_CONFIG_VERSION == 18
+    assert CONTROL_CONFIG_VERSION == 19
     assert config.actuation_permitted is False
-    assert config.trace_metadata()["control_config_version"] == 18
+    assert config.trace_metadata()["control_config_version"] == 19
     metadata = config.trace_metadata()["control_config"]
     assert metadata["fan_hardware"]["name"] == "fan-hardware.yaml"
     assert metadata["safety"]["schema_version"] == 5
-    assert metadata["policy"]["schema_version"] == 14
+    assert metadata["policy"]["schema_version"] == 15
     assert metadata["air_balance"]["name"] == "air-balance.yaml"
     assert metadata["air_balance"]["schema_version"] == 2
     assert len(metadata["safety"]["sha256"]) == 64
@@ -1087,9 +1087,9 @@ def test_v4_to_v5_migration_requires_explicit_supervisor_policy_values(tmp_path:
         ControlConfig.from_directory(tmp_path)
 
     documents["fan-policy.yaml"]["supervisor"] = supervisor
-    documents["fan-policy.yaml"]["schema_version"] = 14
+    documents["fan-policy.yaml"]["schema_version"] = 15
     write_documents(tmp_path, documents)
-    assert ControlConfig.from_directory(tmp_path).policy.schema_version == 14
+    assert ControlConfig.from_directory(tmp_path).policy.schema_version == 15
 
     del documents["fan-policy.yaml"]["supervisor"]["active_policy"]
     write_documents(tmp_path, documents)
@@ -1239,6 +1239,8 @@ def test_the_lower_bound_of_the_mpc_source_age_reads_the_tick_from_safety_yaml(
     """下限は `safety.yaml` をまたぐ。fan-policy.yaml を変えずに tick を延ばしても拒む。"""
     documents = valid_documents()
     documents["safety.yaml"]["tick_ms"] = provisional(tick_ms)
+    # tick を延ばすと Regime の間隔の閾値（1.5 tick）も延びる。ここでは mpc の下限だけを見る（0193）
+    documents["fan-policy.yaml"]["workload_regime"]["minimum_observation_ms"] = 3000
     write_documents(tmp_path, documents)
 
     if accepted:
@@ -1278,3 +1280,95 @@ def test_provisional_values_list_the_new_mpc_optimizer_settings(tmp_path: Path) 
     assert "mpc.optimizer.zone_bounds.top.ceiling" in paths
     # 値そのものは出さない（ProvisionalConfigValue は path と basis だけを持つ）。
     assert all(not hasattr(item, "value") for item in load_config(tmp_path).provisional_values())
+
+
+# --- 決定記録 0193: workload_regime.max_snapshot_gap_ticks（fan-policy.yaml v15） -----------
+
+
+@pytest.mark.parametrize(
+    "ratio", [1, 1.0, 0.5, 0, 0.0, -1.5, "1.5", True, float("nan"), float("inf")]
+)
+def test_regime_gap_ratio_must_be_a_finite_number_above_one(tmp_path: Path, ratio: object) -> None:
+    documents = valid_documents()
+    documents["fan-policy.yaml"]["workload_regime"]["max_snapshot_gap_ticks"] = ratio
+    write_documents(tmp_path, documents)
+
+    with pytest.raises(ValidationError, match="max_snapshot_gap_ticks"):
+        ControlConfig.from_directory(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("minimum_observation_ms", "accepted"),
+    [(1500, True), (1499, False)],
+)
+def test_regime_gap_threshold_must_not_exceed_minimum_observation(
+    tmp_path: Path, minimum_observation_ms: int, accepted: bool
+) -> None:
+    """floor(1.5 * tick_ms 1000) = 1500 と minimum_observation_ms を束ねた検証で比べる。"""
+    documents = valid_documents()
+    documents["fan-policy.yaml"]["workload_regime"]["minimum_observation_ms"] = (
+        minimum_observation_ms
+    )
+    write_documents(tmp_path, documents)
+
+    if accepted:
+        config = ControlConfig.from_directory(tmp_path)
+        assert config.policy.workload_regime.max_snapshot_gap_ticks == 1.5
+    else:
+        with pytest.raises(
+            ValidationError, match=r"threshold_ms=1500; minimum_observation_ms=1499"
+        ):
+            ControlConfig.from_directory(tmp_path)
+
+
+@pytest.mark.parametrize(("tick_ms", "accepted"), [(1333, True), (1334, False)])
+def test_regime_gap_threshold_reads_the_tick_from_safety_yaml(
+    tmp_path: Path, tick_ms: int, accepted: bool
+) -> None:
+    """fan-policy.yaml を変えずに tick を延ばしても拒む（floor(1.5 * 1333) = 1999 <= 2000）。"""
+    documents = valid_documents()
+    documents["safety.yaml"]["tick_ms"] = provisional(tick_ms)
+    write_documents(tmp_path, documents)
+
+    if accepted:
+        assert ControlConfig.from_directory(tmp_path).safety.tick_ms.value == tick_ms
+    else:
+        with pytest.raises(ValidationError, match=r"threshold_ms=2001"):
+            ControlConfig.from_directory(tmp_path)
+
+
+def test_v14_regime_gap_in_ms_is_rejected_and_not_converted(tmp_path: Path) -> None:
+    regime = valid_documents()["fan-policy.yaml"]["workload_regime"]
+    assert isinstance(regime, dict)
+
+    # v14 のまま（max_snapshot_gap_ms）のファイル
+    documents = valid_documents()
+    documents["fan-policy.yaml"]["schema_version"] = 14
+    v14_regime = dict(regime)
+    del v14_regime["max_snapshot_gap_ticks"]
+    v14_regime["max_snapshot_gap_ms"] = 1000
+    documents["fan-policy.yaml"]["workload_regime"] = v14_regime
+    write_documents(tmp_path, documents)
+    with pytest.raises(ValidationError, match="schema_version"):
+        ControlConfig.from_directory(tmp_path)
+
+    # 版だけ v15 に上げ、max_snapshot_gap_ms が残ったファイル
+    documents["fan-policy.yaml"]["schema_version"] = 15
+    write_documents(tmp_path, documents)
+    with pytest.raises(ValidationError, match="max_snapshot_gap"):
+        ControlConfig.from_directory(tmp_path)
+
+    # 新旧が混ざったファイル
+    mixed = dict(regime)
+    mixed["max_snapshot_gap_ms"] = 1000
+    documents["fan-policy.yaml"]["workload_regime"] = mixed
+    write_documents(tmp_path, documents)
+    with pytest.raises(ValidationError, match="max_snapshot_gap_ms"):
+        ControlConfig.from_directory(tmp_path)
+
+    # 比が正しくても v14 を名乗るファイル
+    documents["fan-policy.yaml"]["workload_regime"] = dict(regime)
+    documents["fan-policy.yaml"]["schema_version"] = 14
+    write_documents(tmp_path, documents)
+    with pytest.raises(ValidationError, match="schema_version"):
+        ControlConfig.from_directory(tmp_path)

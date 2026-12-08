@@ -168,7 +168,7 @@ def policy(
     mpc: dict[str, object] | None = None,
 ) -> FanPolicyConfig:
     document: dict[str, object] = {
-        "schema_version": 14,
+        "schema_version": 15,
         "fallback_curve": [
             {"temperature_c": 20.0, "demand": 0.2},
             {"temperature_c": 80.0, "demand": 0.8},
@@ -217,7 +217,7 @@ def policy(
             "cooldown_ms": 20_000,
             "minimum_transition_ms": 2_000,
             "confidence_full_window_ms": 60_000,
-            "max_snapshot_gap_ms": 1_000,
+            "max_snapshot_gap_ticks": 1.5,
         },
         "gate_min_confidence": {
             "limited": provisional(0.6),

@@ -506,7 +506,12 @@ class Harness:
                 else None
             ),
             regime=(
-                WorkloadRegimeEstimator(self.config.policy.workload_regime, catalog, self.clock)
+                WorkloadRegimeEstimator(
+                    self.config.policy.workload_regime,
+                    catalog,
+                    self.clock,
+                    tick_period_ms=self.config.safety.tick_ms.value,
+                )
                 if with_supervisor
                 else None
             ),
