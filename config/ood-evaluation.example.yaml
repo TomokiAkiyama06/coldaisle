@@ -1,0 +1,75 @@
+# `coldaisle-ood-evaluate --ood-evaluation-config` の例（#85 / 決定記録 0191 §2.3 / §2.5）
+#
+# **仮の値の例です。実運用の値ではありません。** そのまま使わず、別のファイル（例: var/ood-evaluation.yaml）
+# に書いてください。コードに既定値はありません（AGENTS.md「絶対に守るルール」9）。
+#
+# ここにある値（R の k の列・S の大きさ・層の下限）は「決めない」値です（0191 §2.5）。報告ごとに
+# inputs.ood_evaluation_config_sha256 と conditions_sha256 で残ります。この評価は合否を出しません（0191 §2.4）。
+#
+# **候補の model_confidence を fan-policy.yaml へ写す経路はありません。** 値を選ぶのは報告の表を見た所有者で、
+# 別の決定記録と 0050 の承認点（閾値の確定）を通してから、人が fan-policy.yaml に書きます（0191 §2.5）。
+#
+# H（held-out regime）は段 2 で足します（0191 §2.8）。この版の設定にはありません。
+schema_version: 1
+
+# R（residual）: 実際の action 列のもとでの予測の誤差を Profile の residual_scales で割った値の最大が
+# k を**超える** example を positive（OOD であるべき）にする。k ごとに表を出す（重複なしの昇順）
+residual_k: {value: [2.0, 3.0, 5.0], status: provisional}
+
+# S（synthetic）: test example の入力を決まった規則で壊したものを positive にする。構成要素が
+# 配線されているかの確認だけに使い、判定の閾値の根拠にはしない（0191 §2.1 / §3）。
+# 倍率は 1 より大きくする（学習範囲の幅 × range_margin × 倍率だけ外へずらす）
+synthetic:
+  feature_range_multiple: {value: 2.0, status: provisional}
+  fan_demand_multiple: {value: 2.0, status: provisional}
+
+# 試す model_confidence の候補（最大 8）。fan-policy.yaml の model_confidence（表の名前は current）に
+# 加えて、同じ test の example で候補ごとに独立した表を出す。各候補は fan-policy.yaml と同じ検証を通す。
+# 名前に current は使えない
+candidates:
+  - name: wider_margin
+    model_confidence:
+      high_min_confidence: {value: 0.85, status: provisional}
+      medium_limit:
+        limit_up: {value: 0.1, status: provisional}
+        limit_down: {value: 0.05, status: provisional}
+      range_margin: {value: 0.2, status: provisional}
+      min_support_count: {value: 5, status: provisional}
+      full_support_count: {value: 50, status: provisional}
+      min_missing_pattern_count: {value: 5, status: provisional}
+      residual_window: {value: 20, status: provisional}
+      residual_min_samples: {value: 5, status: provisional}
+      residual_match_tolerance_ms: {value: 500, status: provisional}
+      residual_max_age_ms: {value: 60000, status: provisional}
+      residual_drift_ood_ratio: {value: 3.0, status: provisional}
+      cap_without_uncertainty: {value: 0.9, status: provisional}
+      cap_before_residual_evidence: {value: 0.7, status: provisional}
+
+# 層（0172 §2.4 と同じ軸）。室温帯を決める metric（anchor の時点の window の最後のフレーム。欠測・stale は unknown）
+room_temperature_metric: air.room
+
+# 室温の帯。below_c 未満をその帯とし、**最後の帯だけ上限を持たない**
+room_temperature_bands:
+  - name: cool
+    below_c: {value: 22.0, status: provisional}
+  - name: mild
+    below_c: {value: 27.0, status: provisional}
+  - name: warm
+
+# workload の層（window の CPU / GPU の電力の平均を帯に入れた組み合わせ。どちらかが欠ければ unknown）
+workload_bands:
+  window_ms: {value: 60000, status: provisional}
+  cpu_metric: power.cpu.package
+  gpu_metric: power.gpu.0
+  cpu_power:
+    - name: idle
+      below_w: {value: 40.0, status: provisional}
+    - name: busy
+  gpu_power:
+    - name: idle
+      below_w: {value: 60.0, status: provisional}
+    - name: busy
+
+# 層の件数の下限。届かない層は insufficient と書く（数字は出す）
+minimum:
+  stratum_examples: {value: 100, status: provisional}

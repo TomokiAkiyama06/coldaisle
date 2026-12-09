@@ -27,57 +27,45 @@ gate が ``blocked`` でも終了コード 0（``blocked`` は評価の結果で
 from __future__ import annotations
 
 import argparse
-import hashlib
 import logging
 import math
-import os
-import stat
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
-
-import yaml
 
 from coldaisle import logs
 from coldaisle.control.evaluation.stats import summarize
-from coldaisle.control.model.calibration_digest import RuntimeCalibration
 from coldaisle.control.model.confidence import ResidualScale
 from coldaisle.control.model.counterfactual import (
-    FEATURE_SCHEMA_V2_VERSION,
-    TARGET_SCHEMA_V2_VERSION,
     ActionTrajectory,
-    RegistryCounterfactualThermalModel,
     ThermalActionSchema,
-    TimeWindow,
     hold_effective,
 )
 from coldaisle.control.model.counterfactual_confidence import StepSupportChecker
-from coldaisle.control.model.counterfactual_training import (
-    load_training_dataset_artifact_v2,
-    recorded_trajectory,
-)
-from coldaisle.control.model.dataset import DatasetExampleV2, WindowFrame, split_temporally_v2
+from coldaisle.control.model.counterfactual_training import recorded_trajectory
+from coldaisle.control.model.dataset import DatasetExampleV2
 from coldaisle.control.model.thermal import ObservedThermalInput, PredictedTarget
-from coldaisle.control.model.training import split_sha256
-from coldaisle.control.model_registry import (
-    MODEL_REGISTRY_CONFIG_FILENAME,
-    ArtifactCapability,
-    ArtifactKind,
-    ArtifactLoadStatus,
-    ArtifactRef,
-    ArtifactStatus,
-    ModelCompatibility,
-    ModelRegistry,
-    ModelRegistryError,
-    ModelRegistryLimits,
-)
-from coldaisle.control.schema import AuthorityStage, PerZone
-from coldaisle.dataset import open_output_root
-from coldaisle.ingest.calibration import Calibration
+from coldaisle.control.model_registry import ModelRegistry
+from coldaisle.control.schema import PerZone
 from coldaisle.measurement import Quality
-from coldaisle.metrics import MetricCatalog
+from coldaisle.offline_evaluation_inputs import (
+    EVALUATION_ERRORS,
+    EvaluationStopped,
+    ReferenceInputs,
+    absolute_out,
+    action_changed,
+    artifact_section,
+    load_registered_model,
+    parse_artifact,
+    read_config_bytes,
+    read_reference_inputs,
+    room_stratum,
+    sha256_hex,
+    verify_training_split,
+    workload_stratum,
+    write_once,
+)
 from coldaisle.thermal_evaluation_report import (
     AXIS_ACTION_CHANGE,
     AXIS_ACTION_SUPPORT,
@@ -109,13 +97,11 @@ from coldaisle.thermal_evaluation_report import (
     QuantileValue,
     SignTest,
     SplitSection,
-    SplitWindow,
     StratumAxis,
     StratumResult,
     ThermalEvaluationConfig,
     ThermalEvaluationReport,
     WorstCase,
-    band_of,
     canonical_report_bytes,
     conditions_sha256,
     evaluate_gate,
@@ -124,23 +110,11 @@ from coldaisle.thermal_evaluation_report import (
     sign_test_p_value,
     stratum_status,
 )
-from coldaisle.training_output import UntrustedPathError, check_trusted_parent
 
 LOGGER = logging.getLogger("coldaisle.thermal_evaluate")
 
 EXIT_OK = 0
 EXIT_FAILED = 1
-
-MAX_EVALUATION_CONFIG_BYTES = 1024 * 1024
-"""設定の入力（4つに共通）を読む上限。
-
-運用の閾値ではなくメモリを守る構造上の上限（0150 §5 の 12 と同じ値）。
-"""
-
-# O_NONBLOCK: 書き手の無い FIFO を開いて止まらない（regular file の読み込みには効かない）
-_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-_WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-_READ_CHUNK_BYTES = 64 * 1024
 
 # 除外の理由（example 単位。0172 §2.3）
 EXCLUDED_OBSERVED_INPUT = "observed_input"
@@ -155,9 +129,6 @@ EXCLUDED_PERSISTENCE_MISSING = "persistence_missing"
 EXCLUDED_PERSISTENCE_STALE = "persistence_stale"
 EXCLUDED_PERSISTENCE_QUALITY = "persistence_quality"
 
-_EVALUATION_ERRORS = (ValueError, TypeError, OSError, ModelRegistryError, RecursionError)
-"""検査・評価の失敗として終了コード 1 にする例外（握りつぶさず、理由をログに出す）。"""
-
 Predictor = Callable[[ObservedThermalInput, ActionTrajectory], tuple[PredictedTarget, ...]]
 """観測と action 列から target の予測を返す。予測できなければ ``ValueError``。"""
 
@@ -165,44 +136,7 @@ SupportCheck = Callable[[ObservedThermalInput, ActionTrajectory], bool]
 """実際の action 列が Profile の step ごとの support の中か（報告だけの層）。"""
 
 
-class EvaluationStopped(Exception):
-    """1つの段で止まった。``stage`` と ``fields`` を構造化ログに出す。"""
-
-    def __init__(self, message: str, *, stage: str, fields: Mapping[str, object]) -> None:
-        super().__init__(message)
-        self.stage = stage
-        self.fields = dict(fields)
-
-
 # ---------------------------------------------------------------- 設定の1回の読み
-
-
-def read_config_bytes(path: Path, *, label: str) -> bytes:
-    """上限＋1 byte まで**だけ**読む。symlink をたどらず regular file だけ（0150 §2.7 と同じ）。"""
-    try:
-        fd = os.open(path, _READ_FLAGS)
-    except OSError as error:
-        raise ValueError(f"{label} を開けない: {path}: {error}") from error
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"{label} が regular file ではない: {path}")
-        chunks: list[bytes] = []
-        total = 0
-        while total <= MAX_EVALUATION_CONFIG_BYTES:
-            chunk = os.read(fd, min(_READ_CHUNK_BYTES, MAX_EVALUATION_CONFIG_BYTES + 1 - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-    finally:
-        os.close(fd)
-    if total > MAX_EVALUATION_CONFIG_BYTES:
-        raise ValueError(f"{label} が上限 {MAX_EVALUATION_CONFIG_BYTES} byte を超える: {path}")
-    return b"".join(chunks)
-
-
-def _sha256(payload: bytes) -> str:
-    return hashlib.sha256(payload).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,70 +145,25 @@ class EvaluationInputs:
 
     config: ThermalEvaluationConfig
     config_sha256: str
-    metric_catalog: MetricCatalog
-    metrics_sha256: str
-    calibration: Calibration
-    calibration_sha256: str
-    registry_limits: ModelRegistryLimits
+    reference: ReferenceInputs
+    """metrics・較正・Registry の上限（``coldaisle-ood-evaluate`` と同じ関数で読む）。"""
 
 
 def read_inputs(args: argparse.Namespace) -> EvaluationInputs:
     """4つの設定を上限で切って1回だけ読み、その bytes から parse して hash する。"""
     config_bytes = read_config_bytes(args.evaluation_config, label="--evaluation-config")
     config = parse_evaluation_config(config_bytes)
-    metrics_bytes = read_config_bytes(args.metrics_config, label="--metrics-config")
-    try:
-        catalog, metrics_sha256 = MetricCatalog.from_yaml_bytes_with_sha256(
-            metrics_bytes, origin=str(args.metrics_config)
-        )
-    except RecursionError as error:
-        raise ValueError("--metrics-config の入れ子が深すぎる") from error
-    calibration_bytes = read_config_bytes(args.calibration, label="--calibration")
-    try:
-        calibration = Calibration.from_json_bytes(calibration_bytes, origin=str(args.calibration))
-    except RecursionError as error:
-        raise ValueError("--calibration の入れ子が深すぎる") from error
-    limits_bytes = read_config_bytes(
-        args.registry_limits / MODEL_REGISTRY_CONFIG_FILENAME, label="--registry-limits"
+    reference = read_reference_inputs(
+        metrics_config=args.metrics_config,
+        calibration=args.calibration,
+        registry_limits=args.registry_limits,
     )
-    limits = ModelRegistryLimits.model_validate(_yaml_mapping(limits_bytes))
     return EvaluationInputs(
-        config=config,
-        config_sha256=_sha256(config_bytes),
-        metric_catalog=catalog,
-        metrics_sha256=metrics_sha256,
-        calibration=calibration,
-        calibration_sha256=_sha256(calibration_bytes),
-        registry_limits=limits,
+        config=config, config_sha256=sha256_hex(config_bytes), reference=reference
     )
-
-
-def _yaml_mapping(payload: bytes) -> dict[str, Any]:
-    try:
-        loaded: object = yaml.safe_load(payload.decode("utf-8"))
-    except (yaml.YAMLError, UnicodeDecodeError, RecursionError) as error:
-        raise ValueError(f"--registry-limits を読めない: {error}") from error
-    if not isinstance(loaded, dict):
-        raise ValueError("--registry-limits が辞書ではない")
-    return loaded
 
 
 # ---------------------------------------------------------------- 1 example の評価（0172 §2.3）
-
-
-def _usable_value(frame: WindowFrame, metric: str) -> float | None:
-    """frame の metric が欠測・stale・``quality != ok`` でなければ値。"""
-    if metric not in frame.values:
-        return None
-    value = frame.values[metric]
-    if (
-        value is None
-        or frame.missing_mask[metric]
-        or frame.stale_mask[metric]
-        or frame.quality[metric] is not Quality.OK
-    ):
-        return None
-    return value
 
 
 def _persistence(example: DatasetExampleV2, metric: str) -> tuple[float | None, str | None]:
@@ -292,55 +181,12 @@ def _persistence(example: DatasetExampleV2, metric: str) -> tuple[float | None, 
 
 
 def _room_stratum(example: DatasetExampleV2, config: ThermalEvaluationConfig) -> str:
-    value = _usable_value(example.window[-1], config.room_temperature_metric)
-    if value is None:
-        return UNKNOWN_STRATUM
-    return band_of(
-        value,
-        tuple(
-            (band.name, None if band.below_c is None else band.below_c.value)
-            for band in config.room_temperature_bands
-        ),
-    )
-
-
-def _window_mean(example: DatasetExampleV2, metric: str, window_ms: int) -> float | None:
-    start = example.action_ts_ms - window_ms
-    values = [
-        value
-        for frame in example.window
-        if frame.ts_ms > start
-        for value in (_usable_value(frame, metric),)
-        if value is not None
-    ]
-    if not values:
-        return None
-    return math.fsum(values) / len(values)
+    return room_stratum(example, config.room_temperature_metric, config.room_temperature_bands)
 
 
 def _workload_stratum(example: DatasetExampleV2, config: ThermalEvaluationConfig) -> str:
     """CPU と GPU の電力の窓の平均の帯の組み合わせ（0172 §2.4 / §5 の 4）。"""
-    bands = config.workload_bands
-    window_ms = bands.window_ms.value
-    cpu = _window_mean(example, bands.cpu_metric, window_ms)
-    gpu = _window_mean(example, bands.gpu_metric, window_ms)
-    if cpu is None or gpu is None:
-        return UNKNOWN_STRATUM
-    cpu_band = band_of(
-        cpu,
-        tuple(
-            (band.name, None if band.below_w is None else band.below_w.value)
-            for band in bands.cpu_power
-        ),
-    )
-    gpu_band = band_of(
-        gpu,
-        tuple(
-            (band.name, None if band.below_w is None else band.below_w.value)
-            for band in bands.gpu_power
-        ),
-    )
-    return f"cpu_{cpu_band}.gpu_{gpu_band}"
+    return workload_stratum(example, config.workload_bands)
 
 
 def _in_step_range_stratum(example: DatasetExampleV2) -> str:
@@ -349,15 +195,6 @@ def _in_step_range_stratum(example: DatasetExampleV2) -> str:
     if spread.front == 0.0 and spread.rear == 0.0 and spread.top == 0.0:
         return IN_STEP_RANGE_NONE
     return IN_STEP_RANGE_VARIED
-
-
-def action_changed(example: DatasetExampleV2) -> bool:
-    """action 列のどこかの step が ``prior_action`` と違う（0172 §2.3）。
-
-    step の値は区間の時間平均 ``step_demand``（決定記録 0182 §2.1）。
-    """
-    prior = example.prior_action.effective_demand
-    return any(step.step_demand != prior for step in example.action_steps)
 
 
 @dataclass(frozen=True, slots=True)
@@ -786,81 +623,6 @@ def evaluate_test_split(
 # ---------------------------------------------------------------- 入力の照合（0172 §2.2）
 
 
-def parse_artifact(value: str) -> ArtifactRef:
-    """``<model_id>@<version>`` を thermal_model の ref にする。"""
-    model_id, separator, version = value.partition("@")
-    if not separator:
-        raise ValueError("--artifact は <model_id>@<version> の形にする")
-    return ArtifactRef(kind=ArtifactKind.THERMAL_MODEL, model_id=model_id, version=version)
-
-
-RegistryStatus = Literal["candidate", "validated", "production", "retired"]
-_STATUS: dict[ArtifactStatus, RegistryStatus] = {
-    ArtifactStatus.CANDIDATE: "candidate",
-    ArtifactStatus.VALIDATED: "validated",
-    ArtifactStatus.PRODUCTION: "production",
-    ArtifactStatus.RETIRED: "retired",
-}
-
-
-@dataclass(frozen=True, slots=True)
-class LoadedModel:
-    """Registry から読んだ封をした型と、記録の状態。"""
-
-    model: RegistryCounterfactualThermalModel
-    status: RegistryStatus
-
-
-def load_registered_model(
-    ref: ArtifactRef, registry: ModelRegistry, inputs: EvaluationInputs
-) -> LoadedModel:
-    """Registry に登録された bytes を読み、L1〜L12 を通す（0172 §2.2。Registry に書かない）。"""
-    snapshot = registry.inspect()
-    record = snapshot.artifacts.get(ref.key)
-    if record is None:
-        raise ValueError(f"artifact が Registry に登録されていない: {ref.key}")
-    metadata = record.metadata
-    if metadata.capability is not ArtifactCapability.COUNTERFACTUAL_ACTION:
-        raise ValueError(
-            "反実仮想（counterfactual_action）の thermal model ではない: "
-            f"{metadata.capability.value}"
-        )
-    compatibility = ModelCompatibility(
-        feature_schema_version=FEATURE_SCHEMA_V2_VERSION,
-        target_schema_version=TARGET_SCHEMA_V2_VERSION,
-        authority_stage=AuthorityStage.SHADOW,
-    )
-    result = registry.load_version(ref, compatibility)
-    if result.status is not ArtifactLoadStatus.LOADED or result.artifact is None:
-        raise ValueError(f"load_version が読めない: {result.status.value}: {result.detail}")
-    if result.artifact.metadata.sha256 != metadata.sha256:
-        raise ValueError("読んだ artifact の checksum が Registry の記録と一致しない")
-    model = RegistryCounterfactualThermalModel.from_verified_artifact(
-        result.artifact,
-        metric_catalog=inputs.metric_catalog,
-        calibration=RuntimeCalibration.available(inputs.calibration.offsets_c),
-    )
-    return LoadedModel(model=model, status=_STATUS[record.status])
-
-
-def _time_window(examples: Sequence[DatasetExampleV2]) -> TimeWindow | None:
-    if not examples:
-        return None
-    return TimeWindow(
-        start_ms=min(example.history_start_ms for example in examples),
-        end_ms=max(example.label_end_ms for example in examples),
-    )
-
-
-def _split_window(examples: Sequence[DatasetExampleV2]) -> SplitWindow:
-    window = _time_window(examples)
-    return SplitWindow(
-        count=len(examples),
-        start_ms=None if window is None else window.start_ms,
-        end_ms=None if window is None else window.end_ms,
-    )
-
-
 def _config_outputs_match(config: ThermalEvaluationConfig, metrics: Iterable[str]) -> None:
     target = sorted(metrics)
     configured = sorted(config.output_metrics())
@@ -874,35 +636,17 @@ def _config_outputs_match(config: ThermalEvaluationConfig, metrics: Iterable[str
 def build_report(args: argparse.Namespace, inputs: EvaluationInputs) -> bytes:
     """0172 §2.2〜§2.7。1つでも外れれば例外（``--out`` を作らない）。"""
     ref = parse_artifact(args.artifact)
-    registry = ModelRegistry(args.registry_root, limits=inputs.registry_limits)
-    loaded = load_registered_model(ref, registry, inputs)
+    registry = ModelRegistry(args.registry_root, limits=inputs.reference.registry_limits)
+    loaded = load_registered_model(ref, registry, inputs.reference)
     model = loaded.model
-    training_data = model.manifest.training_data
     _config_outputs_match(inputs.config, model.target_schema.metrics)
-
-    source = load_training_dataset_artifact_v2(args.dataset)
-    if (
-        source.artifact_id != training_data.dataset_alias
-        or source.manifest_sha256 != training_data.manifest_sha256
-        or source.examples_sha256 != training_data.examples_sha256
-    ):
-        raise ValueError(
-            "--dataset が artifact を学習した dataset ではない（alias・digest の不一致）"
-        )
-    split = split_temporally_v2(
-        source.dataset.examples,
+    verified = verify_training_split(
+        model,
+        args.dataset,
         validation_start_ms=args.validation_start_ms,
         test_start_ms=args.test_start_ms,
     )
-    digest = split_sha256(split)
-    if digest != training_data.split_sha256:
-        raise ValueError(
-            "split の digest が artifact の学習の split と一致しない（境界の取り違え）"
-        )
-    if _time_window(split.test) != training_data.window.test:
-        raise ValueError("test の期間が artifact の学習の split と一致しない")
-    if not split.test:
-        raise ValueError("test が空（空の評価を合格と読ませない）")
+    split = verified.split
 
     outputs = tuple(
         OutputKey(horizon_ms=horizon, metric=metric)
@@ -936,31 +680,13 @@ def build_report(args: argparse.Namespace, inputs: EvaluationInputs) -> bytes:
         support=support,
     )
     return assemble_report(
-        artifact=ArtifactSection(
-            model_id=model.manifest.model_id,
-            version=model.manifest.model_version,
-            sha256=model.artifact_sha256,
-            confidence_profile_sha256=model.manifest.confidence_profile_sha256,
-            registry_status=loaded.status,
-        ),
-        dataset=DatasetSection(
-            alias=source.artifact_id,
-            manifest_sha256=source.manifest_sha256,
-            examples_sha256=source.examples_sha256,
-        ),
-        split=SplitSection(
-            validation_start_ms=args.validation_start_ms,
-            test_start_ms=args.test_start_ms,
-            split_sha256=digest,
-            train=_split_window(split.train),
-            validation=_split_window(split.validation),
-            test=_split_window(split.test),
-            purged=len(split.purged),
-        ),
+        artifact=artifact_section(loaded),
+        dataset=verified.dataset,
+        split=verified.section,
         inputs=InputsSection(
             config_sha256=inputs.config_sha256,
-            metrics_config_sha256=inputs.metrics_sha256,
-            calibration_sha256=inputs.calibration_sha256,
+            metrics_config_sha256=inputs.reference.metrics_sha256,
+            calibration_sha256=inputs.reference.calibration_sha256,
         ),
         outputs=outputs,
         evaluation=evaluation,
@@ -1004,44 +730,6 @@ def assemble_report(
 # ---------------------------------------------------------------- 入口
 
 
-def _absolute(path: Path) -> Path:
-    if ".." in path.parts:
-        raise EvaluationStopped(
-            "--out に '..' は使えない", stage="untrusted_path", fields={"out": str(path)}
-        )
-    absolute = path if path.is_absolute() else Path.cwd() / path
-    return Path(os.path.normpath(absolute))
-
-
-def _refuse_existing_out(parent_fd: int, out: Path) -> None:
-    try:
-        os.stat(out.name, dir_fd=parent_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    raise EvaluationStopped(
-        f"--out が既にある（上書きしない）: {out}",
-        stage="before_write",
-        fields={"out": str(out), "out_exists": True},
-    )
-
-
-def write_report(parent_fd: int, name: str, payload: bytes) -> None:
-    """``O_CREAT | O_EXCL`` で書いて fsync する。途中で失敗したら書きかけを消す。"""
-    fd = os.open(name, _WRITE_FLAGS, 0o644, dir_fd=parent_fd)
-    try:
-        view = memoryview(payload)
-        while view:
-            written = os.write(fd, view)
-            view = view[written:]
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
-        os.unlink(name, dir_fd=parent_fd)
-        raise
-    os.close(fd)
-    os.fsync(parent_fd)
-
-
 def _log_stopped(stop: EvaluationStopped) -> None:
     LOGGER.error(
         str(stop),
@@ -1051,48 +739,14 @@ def _log_stopped(stop: EvaluationStopped) -> None:
 
 def run(args: argparse.Namespace) -> int:
     """1回の評価。報告を書けたら 0、失敗で 1（段は構造化ログ）。"""
-    out = _absolute(args.out)
+    out = absolute_out(args.out)
     try:
         inputs = read_inputs(args)
-    except _EVALUATION_ERRORS as error:
+    except EVALUATION_ERRORS as error:
         raise EvaluationStopped(
             f"設定を読めない: {error}", stage="inputs", fields={"error": str(error)}
         ) from error
-    try:
-        check_trusted_parent(out)
-        parent_fd = open_output_root(out.parent, create=False)
-    except UntrustedPathError as error:
-        raise EvaluationStopped(str(error), stage=error.stage, fields=error.fields()) from error
-    except _EVALUATION_ERRORS as error:
-        raise EvaluationStopped(
-            f"--out の親を開けない: {error}",
-            stage="before_write",
-            fields={"out": str(out), "error": str(error)},
-        ) from error
-    try:
-        _refuse_existing_out(parent_fd, out)
-        try:
-            payload = build_report(args, inputs)
-        except _EVALUATION_ERRORS as error:
-            raise EvaluationStopped(
-                f"評価の前の検査か評価に失敗した: {error}",
-                stage="evaluate",
-                fields={"error": str(error), "error_type": type(error).__name__},
-            ) from error
-        try:
-            write_report(parent_fd, out.name, payload)
-        except FileExistsError as error:
-            raise EvaluationStopped(
-                str(error), stage="before_write", fields={"out": str(out), "out_exists": True}
-            ) from error
-        except OSError as error:
-            raise EvaluationStopped(
-                f"--out を書けない: {error}",
-                stage="write",
-                fields={"out": str(out), "error": str(error)},
-            ) from error
-    finally:
-        os.close(parent_fd)
+    payload = write_once(out, lambda: build_report(args, inputs))
     report = ThermalEvaluationReport.model_validate_json(payload)
     LOGGER.info(
         "評価の報告を書いた（Registry は書いていない。gate は助言）",
@@ -1104,7 +758,7 @@ def run(args: argparse.Namespace) -> int:
                 "outcome": report.gate.outcome,
                 "failed_stage": report.gate.failed_stage,
                 "reasons": list(report.gate.reasons),
-                "report_sha256": _sha256(payload),
+                "report_sha256": sha256_hex(payload),
                 "offline_evaluation_ref": offline_evaluation_ref(payload),
             }
         },

@@ -260,6 +260,7 @@ _ALLOWED = {
     "coldaisle.ingest.calibration",
     "coldaisle.measurement",
     "coldaisle.metrics",
+    "coldaisle.offline_evaluation_inputs",
     "coldaisle.thermal_evaluation_report",
     "coldaisle.training_output",
 }
@@ -295,9 +296,13 @@ def test_nothing_imports_thermal_evaluate() -> None:
 
 def test_only_the_evaluation_cli_and_the_registry_import_the_report_module() -> None:
     # 書き手（評価の CLI）と、段 2 の読み手（coldaisle-registry の validate と、ref の形を書き込みの
-    # 時点で確かめる ModelRegistry.mark_validated()）だけ（0172 §2.7 / §5 の 11）
+    # 時点で確かめる ModelRegistry.mark_validated()）だけ（0172 §2.7 / §5 の 11）。
+    # OOD 評価の CLI（0191）と共有の入力の検査は、報告の欄（artifact・dataset・split）・層の帯の型・
+    # canonical JSON の関数を借りるだけで、thermal の報告を読み書きしない
     assert _importers_of("coldaisle.thermal_evaluation_report") == [
         "control/model_registry.py",
+        "offline_evaluation_inputs.py",
+        "ood_evaluate.py",
         "registry.py",
         "thermal_evaluate.py",
     ]
