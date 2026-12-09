@@ -229,6 +229,7 @@ def build(
         export_binding=covering_export_binding(dedicated)
         if export_binding is None
         else export_binding,
+        same_second_dropped=(),
     )
 
 
@@ -1087,6 +1088,7 @@ def test_declared_changes_must_be_passed_explicitly(tmp_path, rules, clock):
                 declared_changes=[],  # type: ignore[arg-type]
                 calibration_history=history,
                 export_binding=covering_export_binding(str(tmp_path / "decl.db")),
+                same_second_dropped=(),
             )
 
 
@@ -1196,6 +1198,7 @@ def test_calibration_history_must_be_passed_explicitly(tmp_path, rules, clock):
                 declared_changes=NO_CHANGES,
                 calibration_history=(),  # type: ignore[arg-type]
                 export_binding=covering_export_binding(str(tmp_path / "run.db")),
+                same_second_dropped=(),
             )
 
 

@@ -98,6 +98,10 @@ source → normalizer → storeの各段で、CSVにあったのにDBへ届か�
 - 非有限値: `nan`は欠測（`quality=missing`）、`inf`は値を保存せず`quality=suspect`として残る
   （決定記録 0003 §2.8）。datasetでは`value=null`・`missing_mask=true`のsuspect cellになる
 - 対応表に無い列同士の見出し重複: その列は読まないため失う値が無い
+- manifest と照合した CSV で、同じ時刻の文字列がちょうど 2 行続く組（取り込みの再起動の境。
+  決定記録 [0195](decisions/0195-replay-same-second-rows.md)）: 2 行とも書かずにその秒を欠測にする。
+  `same_second_dropped`（行の数）と秒の一覧を取り込みの終わりの集計とログに出す。3 行以上の組と
+  manifest の無い CSV の同じ秒の行は今どおり `duplicates` に数える
 
 ```bash
 uv run coldaisle-daemon \
@@ -194,12 +198,16 @@ v1 との違い（規則の正本は [0087](decisions/0087-dataset-v2-action-gri
   `csv_exports` の照合に失敗したら、較正の記録の被覆と変更の検査へ進まない
 - **`replay_bindings`**（v2 の manifest。決定記録 0100 §2.8）: source run ごとに、再生の timezone・
   `export_binding_sha256`・export ごとの `export_id` / `export_record_sha256` / 日の区間 / `csv_sha256` /
-  `row_seconds_sha256` を持つ。CSV の basename は書かない。v1 の manifest と `SourceRun` は変わらない
+  `row_seconds_sha256` を持つ。CSV の basename は書かない。v1 の manifest と `SourceRun` は変わらない。
+  再生が書かなかった同じ秒の 2 行の組の秒（UTC の Unix 秒の昇順）を `same_second_dropped` に持つ
+  （決定記録 0195 §2.2）。builder は `--replay-path` の CSV から計算し直し、専用 DB にその秒の readings が
+  無いことを確かめてから書く。**一覧が空なら欄を書かない**（同じ秒の行の無い入力の digest は変わらない）
 - **学習の入口**（`training_entry.verify_training_dataset_v2`。決定記録 [0112](decisions/0112-training-replay-path-required.md)）:
   dataset・本番の DB・**元の再生の入力（`--replay-path`。日次 CSV と manifest）**・dataset を作ったときと同じ宣言・
   品質の設定を必須で受け取り、次を確かめる。1つでも外れれば学習しない
   1. `replay_bindings` があり、source run が1つ。元の入力の fingerprint が `SourceRun.source_sha256` と、manifest
-     から計算した `(timezone, export_binding_sha256)` が `ReplayBindingV2` と一致する
+     から計算した `(timezone, export_binding_sha256)` が `ReplayBindingV2` と一致する。CSV から計算し直した
+     同じ秒の 2 行の組の秒が `ReplayBindingV2.same_second_dropped` と一致する（決定記録 0195 §2.2）
   2. 本番の DB を読み取り専用で開き、較正の記録・`csv_exports` の行・run の期間の ControlTick の trace を同じ read
      transaction で読む（`store.export_binding.read_training_production`）。manifest を行と全欄で照合し、
      `calibration_log.verify_training_export_binding` で `export_record_sha256` / `export_binding_sha256` / 写した欄 /

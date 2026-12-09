@@ -12,9 +12,16 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 from enum import StrEnum
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from coldaisle.channels import METRIC_TO_CHANNEL
 from coldaisle.control.schema import (
@@ -791,6 +798,35 @@ class ReplayBindingV2(_Frozen):
     local_timezone: str = Field(min_length=1)
     export_binding_sha256: str = Field(pattern=SHA256_PATTERN)
     exports: tuple[ReplayExportV2, ...] = Field(min_length=1)
+    same_second_dropped: tuple[Annotated[int, Field(ge=0)], ...] = ()
+    """再生が両方とも書かなかった同じ秒の 2 行の組の秒（UTC の Unix 秒の昇順。決定記録 0195 §2.2）。
+
+    builder と学習の入口が ``--replay-path`` の CSV から計算し直して照合する。**空なら直列化に
+    欄を書かない**ので、同じ秒の行の無い入力から作り直した Dataset の manifest と digest は
+    この欄を足す前と同じになる。"""
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_same_second_dropped(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if not self.same_second_dropped:
+            data.pop("same_second_dropped", None)
+        return data
+
+    @model_validator(mode="after")
+    def _same_second_dropped_in_exports(self) -> Self:
+        seconds = list(self.same_second_dropped)
+        if seconds != sorted(set(seconds)):
+            raise ValueError("ReplayBindingV2 の same_second_dropped は重複の無い昇順")
+        for second in seconds:
+            if not any(
+                export.day_start_ms <= second * 1000 < export.day_end_ms for export in self.exports
+            ):
+                raise ValueError(
+                    f"ReplayBindingV2 の same_second_dropped が exports の日の外: {second}"
+                )
+        return self
 
     @model_validator(mode="after")
     def _binding_matches_exports(self) -> Self:

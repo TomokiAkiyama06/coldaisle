@@ -24,10 +24,11 @@ import os
 import stat
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from itertools import islice
+from functools import partial
+from itertools import groupby, islice
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, TextIO
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -89,6 +90,13 @@ FINGERPRINT_V2_TAG = b"coldaisle.replay_fingerprint\x00v2\x00"
 v1（manifest の無い入力）は CSV の名前の長さ（8 bytes）から hash を始める。v2 はこの印から
 始めるので、同じ bytes 列が v1 と v2 で同じ digest になることはない。manifest の無い入力の
 値は v1 のまま変えない。
+"""
+
+SAME_SECOND_PAIR_ROWS = 2
+"""照合した CSV の再生で両方とも書かない、同じ時刻の文字列が続く行の組の大きさ（0195 §2.1）。
+
+運用の値ではなく決定記録の規則そのもの（設定に置かない）。取り込みの再起動の境で、古い行と
+新しい行が同じ秒に記録された形だけを対象にする。3 行以上の組は今どおり ``duplicates`` になる。
 """
 
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -186,6 +194,11 @@ class ReplayExportInputs:
     """入力全体の fingerprint（``replay_sha256`` と同じ値）。"""
     records: tuple[ExportRecord, ...] | None
     """各 CSV の manifest。manifest の無い入力は ``None``（照合していない入力）。"""
+    same_second_dropped: tuple[int, ...] = ()
+    """再生が両方とも書かない同じ秒の 2 行の組の秒（UTC の Unix 秒の昇順。決定記録 0195 §2.2）。
+
+    同じ bytes から :func:`same_second_dropped_seconds` で計算した値。manifest の無い入力は空。
+    """
 
 
 def read_replay_export_inputs(path: Path) -> ReplayExportInputs:
@@ -202,9 +215,22 @@ def read_replay_export_inputs(path: Path) -> ReplayExportInputs:
         raise ValueError(f"CSV が見つからない: {path}")
     manifests = _read_manifests(files)
     _refuse_partial_manifests(files, manifests)
-    snapshot = _snapshot_and_hash(files, manifests, make_snapshot=False)
     if all(manifest is None for manifest in manifests):
+        snapshot = _snapshot_and_hash(files, manifests, make_snapshot=False)
         return ReplayExportInputs(source_sha256=snapshot.digest, records=None)
+    # 同じ秒の 2 行の組（0195 §2.2）は、hash した bytes そのものから数える（読み直しの間の
+    # 差し替えを入れない）
+    snapshot = _snapshot_and_hash(files, manifests, make_snapshot=True)
+    try:
+        return _export_inputs_of_snapshot(files, manifests, snapshot)
+    finally:
+        assert snapshot.file is not None
+        snapshot.file.close()
+
+
+def _export_inputs_of_snapshot(
+    files: list[Path], manifests: list[_ManifestInput | None], snapshot: _Snapshot
+) -> ReplayExportInputs:
     records: list[ExportRecord] = []
     for index, manifest in enumerate(manifests):
         assert manifest is not None
@@ -223,7 +249,78 @@ def read_replay_export_inputs(path: Path) -> ReplayExportInputs:
     ids = [record.export_id for record in records]
     if len(set(ids)) != len(ids):
         raise ReplayBindingError(files[0].name, "export_id_duplicate", "export_id が重複している")
-    return ReplayExportInputs(source_sha256=snapshot.digest, records=tuple(records))
+    dropped: list[int] = []
+    assert snapshot.file is not None
+    for index, record in enumerate(records):
+        name = files[index].name
+        try:
+            zone = ZoneInfo(record.timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ReplayBindingError(
+                name,
+                "timezone_unreadable",
+                f"manifest の timezone を読めない: {record.timezone!r}",
+            ) from exc
+        with _open_segment(snapshot.file, snapshot.segments[index]) as handle:
+            dropped.extend(same_second_dropped_seconds(handle, zone, file=name))
+    return ReplayExportInputs(
+        source_sha256=snapshot.digest,
+        records=tuple(records),
+        same_second_dropped=tuple(sorted(dropped)),
+    )
+
+
+def _stamp_of(row: dict[str, str | None], stamp_column: str) -> str:
+    """行の時刻の文字列（前後の空白を除く）。組の判定はこの文字列の一致で決める（0195 §2.1）。"""
+    return (row.get(stamp_column) or "").strip()
+
+
+def _stamp_of_item(
+    item: tuple[int, dict[str | None, str | None], dict[str, str | None]], *, stamp_column: str
+) -> str:
+    """再生の行（行番号・元の行・列名を正規化した行）の時刻の文字列。"""
+    return _stamp_of(item[2], stamp_column)
+
+
+def _stamp_runs[T](rows: Iterable[T], stamp_of: Callable[[T], str]) -> Iterator[list[T]]:
+    """隣り合う行を、時刻の文字列が同じものごとにまとめる（行の順のまま）。
+
+    export は ``ts_ms`` の昇順に書くので、同じ秒の行は必ず隣り合う（決定記録 0195 §2.1）。
+    """
+    for _, run in groupby(rows, key=stamp_of):
+        yield list(run)
+
+
+def is_same_second_pair(run: Sequence[object], stamp: str) -> bool:
+    """再生が両方とも書かない組か（時刻の文字列がちょうど 2 行で同じ。決定記録 0195 §2.1）。"""
+    return bool(stamp) and len(run) == SAME_SECOND_PAIR_ROWS
+
+
+def same_second_dropped_seconds(handle: TextIO, zone: ZoneInfo, *, file: str) -> list[int]:
+    """manifest と照合した 1 つの CSV で、再生が両方とも書かない組の秒（UTC の Unix 秒、行の順）。
+
+    再生（:class:`ReplaySource`）と同じ組の判定（:func:`_stamp_runs` / :func:`is_same_second_pair`）
+    を CSV の bytes に当てる（決定記録 0195 §2.2）。builder と学習の入口が ``--replay-path`` から
+    計算し直すのに使う。時刻の列が無い・組の時刻が読めない CSV は :class:`ReplayBindingError`。
+    """
+    reader = csv.DictReader(handle)
+    fields = [normalize_column(field) for field in reader.fieldnames or []]
+    stamp_column = next((field for field in TIMESTAMP_COLUMNS if field in fields), None)
+    if stamp_column is None:
+        raise ReplayBindingError(file, "row_time", "時刻の列が無い")
+    rows = (
+        {normalize_column(k): v for k, v in raw_row.items() if k is not None} for raw_row in reader
+    )
+    seconds: list[int] = []
+    for run in _stamp_runs(rows, lambda row: _stamp_of(row, stamp_column)):
+        stamp = _stamp_of(run[0], stamp_column)
+        if not is_same_second_pair(run, stamp):
+            continue
+        try:
+            seconds.append(parse_local(stamp, zone))
+        except ValueError as exc:
+            raise ReplayBindingError(file, "row_time", "時刻として読めない行", stamp) from exc
+    return seconds
 
 
 @dataclass
@@ -351,6 +448,16 @@ def _snapshot_and_hash(
     )
 
 
+def _open_segment(snapshot: BinaryIO, segment: tuple[int, int]) -> TextIO:
+    """snapshot の 1 つの CSV の区間を、CSV として読める text の handle にする。"""
+    segment_start, segment_length = segment
+    return io.TextIOWrapper(
+        io.BufferedReader(_SnapshotSegment(snapshot.fileno(), segment_start, segment_length)),
+        encoding="utf-8-sig",
+        newline="",
+    )
+
+
 class ReplaySource:
     """CSV から `RawMessage` を流す `Source` 実装（FR-101）。
 
@@ -455,6 +562,12 @@ class ReplaySource:
         """空欄ではないのに数値として読めず欠測にしたcell数。"""
         self.header_collisions = 0
         """同じ列名に正規化される見出しの重複数（fileごとに1回数える）。後の列だけが残る。"""
+        self.same_second_dropped = 0
+        """manifest と照合した CSV で、同じ秒の 2 行の組として書かなかった行の数（決定記録 0195）。
+
+        取りこぼしではない（``losses`` に入れない）。規則で決まり、秒は
+        :attr:`same_second_dropped_seconds` に残る。"""
+        self._same_second_seconds: list[int] = []
         self._clock = SimulatedClock(self._first_timestamp_ms())
 
     def _close_snapshot(self) -> None:
@@ -579,14 +692,7 @@ class ReplaySource:
 
     def _open_snapshot_segment(self, index: int) -> TextIO:
         assert self._snapshot is not None
-        segment_start, segment_length = self._snapshot_segments[index]
-        return io.TextIOWrapper(
-            io.BufferedReader(
-                _SnapshotSegment(self._snapshot.fileno(), segment_start, segment_length)
-            ),
-            encoding="utf-8-sig",
-            newline="",
-        )
+        return _open_segment(self._snapshot, self._snapshot_segments[index])
 
     @property
     def local_timezone(self) -> str | None:
@@ -628,6 +734,15 @@ class ReplaySource:
         }
 
     @property
+    def same_second_dropped_seconds(self) -> tuple[int, ...]:
+        """書かなかった同じ秒の 2 行の組の秒（UTC の Unix 秒の昇順。決定記録 0195 §2.1）。
+
+        ``stream()`` を最後まで回した後の値。:func:`read_replay_export_inputs` の
+        ``same_second_dropped`` と同じ bytes なら同じ値になる。
+        """
+        return tuple(sorted(self._same_second_seconds))
+
+    @property
     def hello(self) -> RawHello:
         """再生用の起動バナー。
 
@@ -667,6 +782,7 @@ class ReplaySource:
         """
         for index, path in enumerate(self._files):
             dropped = 0
+            pairs = 0
             handle_context: TextIO
             if self._snapshot is not None:
                 handle_context = self._open_snapshot_segment(index)
@@ -687,38 +803,82 @@ class ReplaySource:
                         "同じ列に正規化される見出しが重複している。後の列だけを使う",
                         extra={logs.FIELDS_KEY: {"file": path.name, "collisions": collisions}},
                     )
-                for line, raw_row in enumerate(reader, start=2):
-                    # DictReaderは余った列をkey None、足りない列をvalue Noneで表す。
-                    # 空欄（""）とは区別できるので、書式の壊れた行として数える
-                    malformed = None in raw_row or any(value is None for value in raw_row.values())
-                    row = {
-                        normalize_column(key): value
-                        for key, value in raw_row.items()
-                        if key is not None
-                    }
-                    parsed = self._parse_row(row, stamp_column, verified=self._verified[index])
-                    if parsed is not None:
-                        row_ms, values, unparsed = parsed
+                verified = self._verified[index]
+                rows = (
+                    (
+                        line,
+                        raw_row,
+                        {
+                            normalize_column(key): value
+                            for key, value in raw_row.items()
+                            if key is not None
+                        },
+                    )
+                    for line, raw_row in enumerate(reader, start=2)
+                )
+                for run in _stamp_runs(rows, partial(_stamp_of_item, stamp_column=stamp_column)):
+                    stamp = _stamp_of(run[0][2], stamp_column)
+                    if verified and is_same_second_pair(run, stamp):
+                        # 決定記録 0195 §2.1: 取り込みの再起動の境の同じ秒の 2 行は、どちらも
+                        # 選ばずその秒を欠測にする。取りこぼしではないので losses に入れない。
+                        # 照合を通った行なので時刻は必ず読める
+                        pairs += 1
                         if report:
-                            self.malformed_rows += int(malformed)
-                            self.unparsed_cells += unparsed
-                        yield row_ms, values
-                        continue
-                    dropped += 1
-                    if report:
-                        self.dropped_rows += 1
-                        if dropped <= MAX_LOGGED_DROPS:
-                            # 壊れたファイルでログを埋めない。総数は最後に出す
+                            second = parse_local(stamp, self._tz)
+                            self.same_second_dropped += len(run)
+                            self._same_second_seconds.append(second)
                             LOGGER.warning(
-                                "時刻として読めない行を捨てた",
+                                "同じ秒の 2 行の組を書かずにその秒を欠測にした（決定記録 0195）",
                                 extra={
                                     logs.FIELDS_KEY: {
                                         "file": path.name,
-                                        "line": line,
-                                        "value": row.get(stamp_column),
+                                        "line": run[0][0],
+                                        "value": stamp,
+                                        "second": second,
                                     }
                                 },
                             )
+                        continue
+                    for line, raw_row, row in run:
+                        # DictReaderは余った列をkey None、足りない列をvalue Noneで表す。
+                        # 空欄（""）とは区別できるので、書式の壊れた行として数える
+                        malformed = None in raw_row or any(
+                            value is None for value in raw_row.values()
+                        )
+                        parsed = self._parse_row(row, stamp_column, verified=verified)
+                        if parsed is not None:
+                            row_ms, values, unparsed = parsed
+                            if report:
+                                self.malformed_rows += int(malformed)
+                                self.unparsed_cells += unparsed
+                            yield row_ms, values
+                            continue
+                        dropped += 1
+                        if report:
+                            self.dropped_rows += 1
+                            if dropped <= MAX_LOGGED_DROPS:
+                                # 壊れたファイルでログを埋めない。総数は最後に出す
+                                LOGGER.warning(
+                                    "時刻として読めない行を捨てた",
+                                    extra={
+                                        logs.FIELDS_KEY: {
+                                            "file": path.name,
+                                            "line": line,
+                                            "value": row.get(stamp_column),
+                                        }
+                                    },
+                                )
+            if report and pairs:
+                LOGGER.info(
+                    "同じ秒の 2 行の組を書かなかった（取りこぼしには数えない。決定記録 0195）",
+                    extra={
+                        logs.FIELDS_KEY: {
+                            "file": path.name,
+                            "pairs": pairs,
+                            "rows": pairs * SAME_SECOND_PAIR_ROWS,
+                        }
+                    },
+                )
             if report and dropped:
                 LOGGER.warning(
                     "再生で行を捨てた",

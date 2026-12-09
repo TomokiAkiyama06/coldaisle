@@ -98,10 +98,12 @@ def build_from(
     dedicated: Path,
     *,
     record_locally: bool = False,
+    same_second_dropped: tuple[int, ...] | None = None,
 ) -> ThermalDatasetV2:
     """元の入力を専用 DB へ再生し、本番の trace を写して Dataset v2 を作る（正当な経路）。
 
     ``record_locally`` では本番の trace を写さず、同じ tick を専用 DB で記録し直す（不正な経路）。
+    ``same_second_dropped`` は省略時に CSV から計算した値（決定記録 0195 §2.2）。
     """
     replay = ReplaySource(out, tz=UTC, timezone_explicit=False, bulk=True, dataset_provenance=True)
     inputs = read_replay_export_inputs(out)
@@ -139,6 +141,9 @@ def build_from(
             declared_changes=NO_CHANGES,
             calibration_history=production.history,
             export_binding=production.binding,
+            same_second_dropped=(
+                inputs.same_second_dropped if same_second_dropped is None else same_second_dropped
+            ),
         )
 
 

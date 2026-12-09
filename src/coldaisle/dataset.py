@@ -35,6 +35,7 @@ from coldaisle.calibration_log import (
     reject_declared_changes_overlapping,
     require_history_covers,
 )
+from coldaisle.channels import METRIC_TO_CHANNEL
 from coldaisle.clock import WallClock
 from coldaisle.control.drift.model import ChangeKind, DeclaredChange
 from coldaisle.control.model.dataset import (
@@ -438,6 +439,7 @@ class ThermalDatasetV2Builder:
         declared_changes: tuple[DeclaredChange, ...],
         calibration_history: CalibrationHistory,
         export_binding: ExportBinding,
+        same_second_dropped: tuple[int, ...],
         production_series: Mapping[str, tuple[SeriesPoint, ...]] | None = None,
     ) -> ThermalDatasetV2:
         """1 source run を決定的に変換する。
@@ -468,6 +470,13 @@ class ThermalDatasetV2Builder:
         写さない。鍵は :func:`production_metrics_of` とちょうど一致しなければ拒否する
         （``None`` は空。CSV の metric だけの spec）。cell の作り方は ``air.*`` と同じ。
 
+        ``same_second_dropped`` は ``--replay-path`` の CSV から計算し直した、再生が両方とも
+        書かない同じ秒の 2 行の組の秒（UTC の Unix 秒の昇順。
+        :func:`~coldaisle.ingest.replay.read_replay_export_inputs` の結果。決定記録 0195 §2.2）。
+        **既定値を持たない**（同じ秒の行が無ければ空の tuple を明示する）。
+        専用 DB にその秒の CSV の metric の readings が1つでもあれば拒否し、通れば
+        ``ReplayBindingV2.same_second_dropped`` に書く。
+
         次の run からは生成しない（example の除外ではなく、生成全体の拒否。0087 §2.1）。
 
         - ``seq`` の順に並べた ControlTick の ``ts_ms`` が狭義単調増加でない
@@ -489,6 +498,10 @@ class ThermalDatasetV2Builder:
             )
         if not isinstance(export_binding, ExportBinding):
             raise TypeError("export_binding は read_production_records() の結果を明示して渡す")
+        if not isinstance(same_second_dropped, tuple) or not all(
+            type(second) is int for second in same_second_dropped
+        ):
+            raise TypeError("same_second_dropped は UTC の Unix 秒の tuple を明示して渡す")
         declared_calibration = tuple(
             sorted(
                 {
@@ -512,6 +525,7 @@ class ThermalDatasetV2Builder:
             _require_db_binding(
                 self._store, (export_binding.timezone, export_binding.export_binding_sha256)
             )
+            _require_same_second_dropped_absent(self._store, same_second_dropped)
             # trace は tuple にせず流す（#416）。移行前の行の拒否も _RunTicks の走査の中で行う
             ticks = _RunTicks(
                 self._store,
@@ -593,7 +607,9 @@ class ThermalDatasetV2Builder:
                     restart=excluded[ActionExclusionReason.RESTART],
                     tick_id_gap=excluded[ActionExclusionReason.TICK_ID_GAP],
                 ),
-                replay_bindings=(_replay_binding_v2(source_run, export_binding),),
+                replay_bindings=(
+                    _replay_binding_v2(source_run, export_binding, same_second_dropped),
+                ),
                 production_metrics=production_metrics_of(spec),
             ),
             examples=built,
@@ -715,13 +731,17 @@ def _action_context(tick: ControlTick, raw: dict[str, object]) -> ActionContext:
     )
 
 
-def _replay_binding_v2(source_run: SourceRun, binding: ExportBinding) -> ReplayBindingV2:
+def _replay_binding_v2(
+    source_run: SourceRun, binding: ExportBinding, same_second_dropped: tuple[int, ...]
+) -> ReplayBindingV2:
     """照合を通った export から ``ReplayBindingV2`` を作る。
 
-    CSV の basename は書かない（0100 §2.8）。
+    CSV の basename は書かない（0100 §2.8）。``same_second_dropped`` は空なら直列化に出ない
+    （決定記録 0195 §2.2）。
     """
     return ReplayBindingV2(
         run_id=source_run.run_id,
+        same_second_dropped=same_second_dropped,
         local_timezone=binding.timezone,
         export_binding_sha256=binding.export_binding_sha256,
         exports=tuple(
@@ -736,6 +756,23 @@ def _replay_binding_v2(source_run: SourceRun, binding: ExportBinding) -> ReplayB
             for record in binding.records
         ),
     )
+
+
+def _require_same_second_dropped_absent(store: SqliteStore, seconds: tuple[int, ...]) -> None:
+    """再生が書かなかったはずの同じ秒に、専用 DB の CSV の metric の readings が無いことを確かめる。
+
+    決定記録 0195 §2.2。秒は CSV の時刻の文字列の秒 × 1000 の ``ts_ms`` で保存される（0100 §2.4）。
+    """
+    for second in seconds:
+        ts_ms = second * 1000
+        present = sorted(
+            metric for metric in METRIC_TO_CHANNEL if store.series(metric, ts_ms, ts_ms + 1)
+        )
+        if present:
+            raise ValueError(
+                "--replay-path の同じ秒の 2 行の組の秒に、専用 DB の readings がある"
+                f"（決定記録 0195 §2.2）: {second} {present}"
+            )
 
 
 def _require_db_binding(store: SqliteStore, expected: tuple[str | None, str | None]) -> None:
@@ -1538,6 +1575,7 @@ def _main_v2(args: argparse.Namespace) -> int:
                 declared_changes=declared.changes,
                 calibration_history=history,
                 export_binding=production.binding,
+                same_second_dropped=inputs.same_second_dropped,
                 production_series=production.production_series,
             )
     except ValueError as error:

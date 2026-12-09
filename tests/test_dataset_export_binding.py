@@ -159,6 +159,7 @@ def test_builder_requires_a_sealed_export_binding(tmp_path, rules, clock):
                 declared_changes=NO_CHANGES,
                 calibration_history=covering_history(dedicated_path(store)),
                 export_binding=FIXTURE_BINDING,  # type: ignore[arg-type]
+                same_second_dropped=(),
             )
     with pytest.raises(TypeError):
         ExportBinding(object(), (fixture_export_record(),))

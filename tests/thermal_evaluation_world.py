@@ -171,6 +171,7 @@ def _build(out: Path, prod: Path, rules: QualityRules, dedicated: Path) -> Therm
             declared_changes=NO_CHANGES,
             calibration_history=production.history,
             export_binding=production.binding,
+            same_second_dropped=(),
         )
 
 
