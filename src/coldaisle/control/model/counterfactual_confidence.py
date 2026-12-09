@@ -37,6 +37,7 @@ from coldaisle.control.model.confidence import (
     ConfidenceAssessment,
     ConfidenceProfileSpec,
     MissingPatternCount,
+    ProfileCoverage,
     ResidualDriftMonitor,
     ResidualEvidence,
     ResidualScale,
@@ -672,6 +673,14 @@ class CounterfactualConfidenceAssessor:
     def policy(self) -> ModelConfidencePolicy:
         """この判定器が使っている設定（runtime の設定と同じかを呼び出し側が確かめる）。"""
         return self._core.policy
+
+    def coverage(self, observed: ObservedThermalInput) -> ProfileCoverage:
+        """入力を同梱 Profile と照らす。**判定はせず、素材だけを返す**（v1 の判定器と同じ）。
+
+        offline の OOD 評価（#85 / 決定記録 0191 §2.2）が、example の落ちた support cell を
+        判定と同じ照合で数えるための入口。入力の形が feature schema と合わなければ例外。
+        """
+        return self._core.coverage(observed)
 
     def held_support(self, observed: ObservedThermalInput) -> StepSupportViolation | None:
         """anchor 推論の held の列を step ごとの support に照らした結果（0084 §2.1）。"""

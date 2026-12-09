@@ -315,9 +315,10 @@ def test_nothing_imports_train() -> None:
 
 
 def test_only_train_and_registry_import_training_output() -> None:
-    # thermal_evaluate.py は --out の親の検査（check_trusted_parent）だけを使う（0172 §2.2）
+    # offline 評価の CLI（0172 / 0191）が共有する offline_evaluation_inputs.py は、--out の親の検査
+    # （check_trusted_parent）だけを使う（0172 §2.2）
     assert _importers_of("coldaisle.training_output") == [
+        "offline_evaluation_inputs.py",
         "registry.py",
-        "thermal_evaluate.py",
         "train.py",
     ]

@@ -73,6 +73,7 @@ uv run python -I -m coldaisle.hint_certify --config-dir var/control-config --reg
 #   本番は `/opt/coldaisle/.venv/bin/python -I -m coldaisle.hint_certify ...`（console script の coldaisle-hint-certify は -I -m でないので何もしない。docs/ubuntu-deploy.md 6.10）
 uv run coldaisle-authority rollback --authority-root <dir> --reason "fand 停止中に戻す"  # fand が止まっているときの rollback（uid で拒まない）
 uv run coldaisle-thermal-evaluate --registry-root var/model-registry --registry-limits config --artifact rack-thermal@0.1.0 --dataset var/datasets/dataset-<32 hex> --validation-start-ms <境界> --test-start-ms <境界> --evaluation-config var/thermal-evaluation.yaml --metrics-config config/metrics.yaml --calibration config/calibration.json --out var/thermal-evaluation/<名前>.json  # 反実仮想 Thermal Model の offline 評価（学習した dataset の test だけ・persistence と対で比べる。**書くのは --out だけ**・Registry に書かない。gate は助言。設定の例は config/thermal-evaluation.example.yaml（仮の値）。#84 / 決定記録 0172）
+uv run coldaisle-ood-evaluate --registry-root var/model-registry --registry-limits config --artifact rack-thermal@0.1.0 --dataset var/datasets/dataset-<32 hex> --validation-start-ms <境界> --test-start-ms <境界> --control-config var/control-config --ood-evaluation-config var/ood-evaluation.yaml --metrics-config config/metrics.yaml --calibration config/calibration.json --out var/ood-evaluation/<名前>.json  # OOD 判定の FP / FN を学習した dataset の test で数える（R: 誤差が k を超える・S: 入力を壊す。Gate の判断の行列・model_confidence の候補ごと。**書くのは --out だけ**・**合否を出さない**・候補の値を設定へ写さない。設定の例は config/ood-evaluation.example.yaml（仮の値）。#85 / 決定記録 0191）
 uv run coldaisle-registry validate --root var/model-registry --artifact thermal_model/rack-thermal/0.1.0 --thermal-evaluation var/thermal-evaluation/<名前>.json --evaluation-config var/thermal-evaluation.yaml --actor evaluator --reason "offline gates passed" --expected-revision <rev>  # 反実仮想 Thermal Model を validated にする唯一の経路（報告と設定を照合し gate を作り直す。pass のときだけ。ref は CLI が作り、報告は Registry の artifact の隣へ写る。自由記述の --offline-evaluation-ref は拒否。#84 / 決定記録 0172 §2.7）
 COLDAISLE_DB=var/coldaisle.db uv run uvicorn coldaisle.api:app --host 127.0.0.1 --port 8000
 COLDAISLE_DB=var/coldaisle.db uv run uvicorn coldaisle.server:app --port 8000  # + AI ツールの窓口
@@ -304,6 +305,8 @@ src/coldaisle/
   gpu_fan_curve.py # root の `coldaisle-gpu-fan`: GPU の Fan を GPU コアの温度の曲線で書く（NVML を ctypes で。fand の外）。止まったら既定の制御へ戻す。**標準ライブラリだけ・coldaisle を import しない**（`python3 -I -S`）。#285 / 決定記録 0128
   calibration_log.py # 合成の起点の部品: 較正の変更の記録（取り込みの起動時の lock と追記・運転中の時刻の下限・Dataset v2 と学習の入口の検査）。書き手は取り込みだけ。#233 / 決定記録 0099
   thermal_evaluate.py # 合成の起点: 反実仮想 Thermal Model の offline 評価の CLI `coldaisle-thermal-evaluate`（学習した dataset の test・persistence との対の比較・辞書式の gate）。**書くのは --out だけ**。**どこからも import しない**。#84 / 決定記録 0172。報告・設定の型と gate・digest の関数は葉の `thermal_evaluation_report.py`（coldaisle を import しない）
+  ood_evaluate.py # 合成の起点: OOD 判定の offline 評価の CLI `coldaisle-ood-evaluate`（学習した dataset の test・R / S の正解・Gate の判断の行列・`model_confidence` の候補の比較）。**書くのは --out だけ**・**合否を出さない**。**どこからも import しない**。#85 / 決定記録 0191
+  offline_evaluation_inputs.py # 合成の起点の部品: `coldaisle-thermal-evaluate` と `coldaisle-ood-evaluate` が共有する入力の検査（artifact・dataset・split の照合）・層・`--out` の1回の書き込み（0191 §2.3「同じ関数」）。control へ届く module を import しない
   control_daemon.py # 合成の起点: Fan制御デーモン。**hwmonへ書くのはこのプロセスだけ**。#74
   store/      # L1: SQLite、ロールアップ、CSVエクスポート
   api/        # L2: FastAPI、WebSocket
@@ -335,7 +338,7 @@ src/coldaisle/
   web/        # L4: 静的アセット。airflow-trace.js が decision trace の版の解釈を1か所で持つ（0071 §2.3）
 firmware/     # ESP32-S3 Arduino スケッチ。**コンパイルは人の手**（#11 / 決定記録 0022 §2.9）
 deploy/       # Ubuntu 常駐化のテンプレート（systemd / udev）。**仮の値だけ**。手順は docs/ubuntu-deploy.md（#57）
-config/       # rules.yaml, calibration.json, coldaisle.toml, evaluation.yaml, drift.yaml, air-balance-shadow.yaml, rl-training.yaml, soak.yaml, load-distribution.yaml, airflow-characterization.yaml, control-admin.yaml / control-admin.dev.yaml, learned-channel.yaml, gpu_state.yaml（`sys.gpu_state` の `ai_units`。決定記録 0163 §2.6）, training.example.yaml（`coldaisle-train` の仮の値の例）（Control Config の4ファイル fan-hardware / safety / fan-policy / air-balance は実運用のものを置かない。docs/control-config.md）
+config/       # rules.yaml, calibration.json, coldaisle.toml, evaluation.yaml, ood-evaluation.example.yaml（`coldaisle-ood-evaluate` の仮の値の例）, drift.yaml, air-balance-shadow.yaml, rl-training.yaml, soak.yaml, load-distribution.yaml, airflow-characterization.yaml, control-admin.yaml / control-admin.dev.yaml, learned-channel.yaml, gpu_state.yaml（`sys.gpu_state` の `ai_units`。決定記録 0163 §2.6）, training.example.yaml（`coldaisle-train` の仮の値の例）（Control Config の4ファイル fan-hardware / safety / fan-policy / air-balance は実運用のものを置かない。docs/control-config.md）
 memory/       # 運用メモリ（いまの閾値・較正値）。`coldaisle-memory` が更新案を出す
 docs/         # 要件定義、仕様レビュー、ADR
 tests/
