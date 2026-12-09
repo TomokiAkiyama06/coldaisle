@@ -1,7 +1,7 @@
 # 決定記録 0196: `/opt/coldaisle` を `e780796` から 0193（Regime の gap の比）の入った main へ更新し、0194 の帯と RulePolicy を同じ再起動で入れるときにやり直す確認（区分 S）
 
 - **種別**: Decision Record
-- **Status**: Proposed
+- **Status**: FINAL（2026-12-09、リポジトリ所有者の承認。§5 の 1〜5 はすべて推奨の案）
 - **Date**: 2026-12-09
 - **Supersedes**: なし（[`0167`](0167-opt-update-recheck-scope.md) §2.1 の区分 S が「更新の前に新しい決定記録で決める」とした、この 1 回の更新の確認を決める）
 - **関連**: [`0090`](0090-authority-bound-to-loaded-config.md) / [`0121`](0121-hardware-test-procedure.md) §2.3 / [`0161`](0161-fand-enable-prerequisites.md) §2.4 /
@@ -203,7 +203,7 @@ Regime の確認（上の 2 行）は Fan に効かないので、不合格で�
 | `fan-policy.yaml` を YAML の読み書き（load → dump）で作り直す | コメントと anchor の形が変わり、diff が読めなくなる。文字列の塊の置き換えと、YAML として読み直した結果の照合を組み合わせる |
 | DB の backup を取る | migration が無く、古いコードも更新の間の行を読める（§2.6）。0188 §4 と同じ |
 
-## 5. 判断点（推奨を先頭に）
+## 5. 判断点（2026-12-09 に所有者がすべて推奨の案を選んだ）
 
 | # | 判断 | 選択肢 | いつまでに | 状態 |
 |---|---|---|---|---|
