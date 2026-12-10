@@ -5,7 +5,8 @@
 1. dataset が export の束縛（``ReplayBindingV2``）を持ち、source run が1つであること
    （0112 §2.3 の表 3）
 2. 元の入力の fingerprint と manifest の束縛が、dataset の ``SourceRun`` と
-   ``ReplayBindingV2`` に一致すること（0112 §2.1）
+   ``ReplayBindingV2`` に一致すること（0112 §2.1）。CSV から計算し直した同じ秒の 2 行の組の秒が
+   ``ReplayBindingV2.same_second_dropped`` に一致すること（決定記録 0195 §2.2）
 3. 本番の DB を読み取り専用で開き、較正の記録・``csv_exports`` の行・run の期間の
    ControlTick の trace を同じ read transaction で読む。manifest を行と全欄で照合し
    （0100 §2.6）、dataset の束縛を行から計算し直して照合する（0100 §2.8）。trace が保持期間で
@@ -105,6 +106,12 @@ def verify_training_dataset_v2(
         raise TrainingDatasetRefused(
             "--replay-path の manifest から計算した束縛が ReplayBindingV2 と一致しない"
         )
+    # 決定記録 0195 §2.2: 同じ秒の 2 行の組の秒を CSV から計算し直して照合する
+    if inputs.same_second_dropped != binding.same_second_dropped:
+        raise TrainingDatasetRefused(
+            "--replay-path の CSV から計算した同じ秒の 2 行の組の秒が "
+            "ReplayBindingV2.same_second_dropped と一致しない（決定記録 0195 §2.2）"
+        )
 
     # 0112 §2.3: 一時の専用 DB で作り直して公開物の bytes を比べる
     with tempfile.TemporaryDirectory(prefix="coldaisle-training-") as directory:
@@ -140,6 +147,12 @@ def verify_training_dataset_v2(
             ).run()
             if stats.dataset_incomplete:
                 raise TrainingDatasetRefused("元の入力を欠けなく再生できない")
+            # 再生が実際に書かなかった秒も dataset の記録と同じであること（0195 §2.2）
+            if replay.same_second_dropped_seconds != binding.same_second_dropped:
+                raise TrainingDatasetRefused(
+                    "再生が書かなかった同じ秒の 2 行の組の秒が "
+                    "ReplayBindingV2.same_second_dropped と一致しない（決定記録 0195 §2.2）"
+                )
             # 0100 §2.6 / §2.8 と 0112 §2.3 の 2: 本番の DB を1つの read transaction で読み、
             # trace は持たずにその中で一時の専用 DB へ写す（#416）。専用 DB の bind は空の DB を
             # 求めるので、写すのは再生の後（0112 §2.3 の 1 → 2 の順）。ブロックの中の検査で
@@ -175,6 +188,7 @@ def verify_training_dataset_v2(
                 declared_changes=declared_changes,
                 calibration_history=history,
                 export_binding=production.binding,
+                same_second_dropped=binding.same_second_dropped,
                 production_series=production.production_series,
             )
     if published_bytes(rebuilt) != published_bytes(dataset):

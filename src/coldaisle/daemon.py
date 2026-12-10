@@ -122,6 +122,9 @@ class Stats:
     """既にある `(metric, ts_ms)` として無視された行数（決定記録 0012 §2.4）。"""
     queue_drops: int = 0
     """待ち行列が溢れて捨てたメッセージ数（決定記録 0012 §2.3）。"""
+    same_second_dropped: int = 0
+    """manifest と照合した CSV の再生で、同じ秒の 2 行の組として書かなかった行の数（0195）。
+    取りこぼしではないので dataset の完了の判定に入れない。再生以外は 0。"""
     notifications: int = 0
     """送った通知の数（#20）。抑制されたぶんは含まない。"""
     explanations: int = 0
@@ -146,6 +149,7 @@ class Stats:
             "alerts_fired": self.alerts_fired,
             "duplicates": self.duplicates,
             "queue_drops": self.queue_drops,
+            "same_second_dropped": self.same_second_dropped,
             "notifications": self.notifications,
             "explanations": self.explanations,
             "before_calibration_record": self.before_calibration_record,
@@ -342,6 +346,9 @@ class Daemon:
             self._handle(*received)
             if max_samples is not None and self.stats.samples >= max_samples:
                 break
+        same_second_dropped = getattr(self._source, "same_second_dropped", 0)
+        if isinstance(same_second_dropped, int):
+            self.stats.same_second_dropped = same_second_dropped
         if self._dataset_run_alias is not None:
             self._finish_dataset_run(reached_eof=reached_eof)
         if self._explain_thread is not None:

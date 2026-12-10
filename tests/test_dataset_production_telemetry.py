@@ -289,6 +289,7 @@ def test_the_builder_refuses_series_that_do_not_match_the_spec(env, rules, serie
                 declared_changes=NO_CHANGES,
                 calibration_history=production.history,
                 export_binding=production.binding,
+                same_second_dropped=(),
                 production_series=series,
             )
 

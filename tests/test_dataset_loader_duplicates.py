@@ -176,6 +176,7 @@ def v2_dataset(make_store) -> ThermalDatasetV2:
         declared_changes=(),
         calibration_history=covering_history(dedicated),
         export_binding=covering_export_binding(dedicated),
+        same_second_dropped=(),
     )
 
 
